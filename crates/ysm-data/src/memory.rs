@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use rust_decimal::Decimal;
-use ysm_core::commit::{CommitRequest, CommitResult, is_sql_identifier};
+use ysm_core::commit::{CommitRequest, CommitResult, is_updatable_skill_column};
 use ysm_core::evolution::growth_depth;
 use ysm_core::model::{
     CreatureEnhance, LevelBonusStage, LevelBonusUsage, RandomGroupUsage, STAT_COUNT, SkillDisplay, SkillTreeEntry,
@@ -16,6 +16,7 @@ use ysm_core::model::{
 use ysm_core::random_group::RandomSkillGroup;
 use ysm_core::value::{BUSINESS_FIELDS, FieldKind, FieldValue, SkillField, SkillRecord};
 
+use crate::skill_tooltips::{SkillTooltipData, SkillTooltipQuery};
 use crate::{DataError, Result, SummonRepository};
 
 #[derive(Debug, Clone)]
@@ -27,6 +28,7 @@ struct MemSkill {
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryRepository {
     summons: BTreeMap<i32, SummonListItem>,
+    strings: BTreeMap<i32, String>,
     skills: BTreeMap<i32, MemSkill>,
     trees: BTreeMap<i32, Vec<SkillTreeEntry>>,
     stats: BTreeMap<i32, StatBlock>,
@@ -38,6 +40,78 @@ pub struct InMemoryRepository {
 impl InMemoryRepository {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn insert_from_template(&mut self, insert: &ysm_core::summon_creation::SummonInsert) -> Result<()> {
+        insert.validate().map_err(DataError::Invalid)?;
+        let id = insert.spec.summon_id;
+        let source = self
+            .summons
+            .get(&insert.source.summon_id)
+            .cloned()
+            .ok_or_else(|| DataError::NotFound("Summon template".into()))?;
+        if source.skill_tree_ids != insert.source.skill_tree_ids
+            || source.card_id != insert.source.card_id
+            || source.stat_id != insert.source.stat_id
+        {
+            return Err(DataError::Invalid("Summon template changed. Refresh the proposal.".into()));
+        }
+        let name = self
+            .strings
+            .get(&insert.name_code)
+            .cloned()
+            .ok_or_else(|| DataError::NotFound("New summon name".into()))?;
+        if self.bonuses.contains_key(&id)
+            || self.summons.values().any(|s| {
+                s.evolve_target == id
+                    || (id <= s.summon_id && id > s.summon_id.saturating_sub(growth_depth(s.form)))
+                    || (insert.card_id > 0 && s.card_id == insert.card_id)
+                    || (insert.stat_id > 0 && s.stat_id == insert.stat_id)
+            })
+        {
+            return Err(DataError::Invalid("Summon or related resource ID already in use.".into()));
+        }
+        if insert.stat_id > 0 {
+            let original =
+                self.stats.get(&source.stat_id).ok_or_else(|| DataError::NotFound("Summon template stats".into()))?;
+            if self.stats.insert(insert.stat_id, StatBlock { id: insert.stat_id, values: original.values }).is_some() {
+                return Err(DataError::Invalid("Stat ID already in use.".into()));
+            }
+        }
+        if let Some(bonus) = self.bonuses.get(&source.summon_id).copied() {
+            self.bonuses.insert(id, bonus);
+        }
+        for (idx, tree_id) in insert.tree_ids.into_iter().enumerate().filter(|(_, id)| *id > 0) {
+            if self.trees.contains_key(&tree_id) || self.summons.values().any(|s| s.skill_tree_ids.contains(&tree_id)) {
+                return Err(DataError::Invalid("Tree ID already in use.".into()));
+            }
+            let mut rows = if insert.spec.copy_skills {
+                self.trees.get(&source.skill_tree_ids[idx]).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for skill in insert.spec.skills.iter().filter(|s| usize::from(s.slot) == idx + 1) {
+                if !self.skills.contains_key(&skill.skill_id)
+                    || rows.iter().any(|r| r.skill_id == skill.skill_id && r.lv == skill.level)
+                {
+                    return Err(DataError::Invalid(format!("Missing or duplicate added skill #{}.", skill.skill_id)));
+                }
+                rows.push(skill.entry(tree_id));
+            }
+            self.insert_tree(tree_id, rows);
+        }
+        self.insert_summon(SummonListItem {
+            summon_id: id,
+            summon_name: name.clone(),
+            card_id: insert.card_id,
+            card_name: (insert.card_id > 0).then_some(name),
+            evolve_target: 0,
+            form: 1,
+            stat_id: insert.stat_id,
+            skill_tree_ids: insert.tree_ids,
+            ..source
+        });
+        Ok(())
     }
 
     pub fn insert_summon(&mut self, summon: SummonListItem) {
@@ -139,12 +213,60 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
 }
 
 impl SummonRepository for InMemoryRepository {
+    fn commit_reviewed(
+        &mut self,
+        prepare: &mut dyn FnMut(&mut dyn SummonRepository) -> Result<CommitRequest>,
+    ) -> Result<CommitResult> {
+        let request = prepare(self)?;
+        self.commit(&request)
+    }
     fn test_connection(&mut self) -> Result<String> {
         Ok(format!("In-memory demo data ({} summons, {} skills)", self.summons.len(), self.skills.len()))
     }
 
     fn summon_by_id(&mut self, summon_id: i32) -> Result<Option<SummonListItem>> {
         Ok(self.summons.get(&summon_id).cloned())
+    }
+
+    fn summon_creation_context(
+        &mut self,
+        template_id: i32,
+    ) -> Result<ysm_core::summon_creation::SummonCreationContext> {
+        use ysm_core::summon_creation::{SummonColumns, SummonCreationContext};
+        let template = self
+            .summon_by_id(template_id)?
+            .ok_or_else(|| DataError::NotFound(format!("Summon template {template_id}")))?;
+        let next = |v: Option<i32>| {
+            v.unwrap_or(0)
+                .max(0)
+                .checked_add(1)
+                .ok_or_else(|| DataError::Invalid("Resource ID range exhausted.".into()))
+        };
+        let columns = |list: &str| list.split_whitespace().map(str::to_owned).collect();
+        Ok(SummonCreationContext {
+            template,
+            next_summon_id: next(
+                self.summons
+                    .keys()
+                    .chain(self.bonuses.keys())
+                    .copied()
+                    .chain(self.summons.values().map(|s| s.evolve_target))
+                    .max(),
+            )?,
+            next_card_id: next(self.summons.values().map(|s| s.card_id).max())?,
+            next_stat_id: next(self.summons.values().map(|s| s.stat_id).chain(self.stats.keys().copied()).max())?,
+            next_tree_id: next(
+                self.summons.values().flat_map(|s| s.skill_tree_ids).chain(self.trees.keys().copied()).max(),
+            )?,
+            next_string_code: self.next_assistant_ids()?.1,
+            columns: SummonColumns {
+                summon: columns(
+                    "id name_id form evolve_target card_id stat_id skill_tree1_id skill_tree2_id skill_tree3_id skill_tree4_id skill_tree5_id",
+                ),
+                card: columns("id name_id summon_id"),
+                tree: columns("skill_tree_id skill_id jp_ratio"),
+            },
+        })
     }
 
     fn summons_by_card_id(&mut self, card_id: i32) -> Result<Vec<SummonListItem>> {
@@ -242,12 +364,47 @@ impl SummonRepository for InMemoryRepository {
             .collect())
     }
 
+    fn skill_tooltip_data(&mut self, query: &SkillTooltipQuery) -> Result<SkillTooltipData> {
+        let mut data = SkillTooltipData::default();
+        for (column, id) in [("text_id", query.name_id), ("tooltip_id", query.template_id)] {
+            let matches = |field: &SkillField| field.name == column && field.value == FieldValue::I32(id);
+            if let Some(skill) = self.skills.values().find(|skill| skill.fields.iter().any(matches)) {
+                let text = if column == "text_id" {
+                    Some(&skill.display.skill_name)
+                } else {
+                    skill.display.tooltip_markup.as_ref()
+                };
+                if let Some(text) = text {
+                    data.strings.insert(id, text.clone());
+                }
+            }
+        }
+        Ok(data)
+    }
+    fn string_values(&mut self, codes: &[i32]) -> Result<HashMap<i32, String>> {
+        Ok(codes.iter().filter_map(|id| self.strings.get(id).map(|s| (*id, s.clone()))).collect())
+    }
+
     fn search_skills(&mut self, text: &str, limit: usize) -> Result<Vec<SkillDisplay>> {
+        self.search_skill_donors(text, None, limit)
+    }
+
+    fn search_skill_donors(&mut self, text: &str, effect_type: Option<i32>, limit: usize) -> Result<Vec<SkillDisplay>> {
         let search = text.trim().to_lowercase();
         let exact_id: Option<i32> = search.parse().ok();
         let mut found: Vec<SkillDisplay> = self
             .skills
             .values()
+            .filter(|skill| {
+                effect_type.is_none_or(|effect| {
+                    skill
+                        .fields
+                        .iter()
+                        .find(|f| f.name == "effect_type")
+                        .and_then(|f| f.value.to_string().parse::<i32>().ok())
+                        == Some(effect)
+                })
+            })
             .map(|s| &s.display)
             .filter(|d| {
                 search.is_empty()
@@ -263,6 +420,20 @@ impl SummonRepository for InMemoryRepository {
 
     fn random_groups(&mut self, group_ids: &[i32]) -> Result<HashMap<i32, RandomSkillGroup>> {
         Ok(group_ids.iter().filter_map(|id| self.groups.get(id)).map(|g| (g.group_id, g.clone())).collect())
+    }
+
+    fn next_assistant_ids(&mut self) -> Result<(i32, i32)> {
+        let skill = self.skills.keys().next_back().copied().unwrap_or(0);
+        let string = self
+            .skills
+            .values()
+            .flat_map(|s| &s.fields)
+            .filter(|f| matches!(f.name.as_str(), "text_id" | "tooltip_id"))
+            .filter_map(|f| if let FieldValue::I32(value) = f.value { Some(value) } else { None })
+            .max()
+            .unwrap_or(0);
+        let next = |id: i32| id.checked_add(1).ok_or_else(|| DataError::Invalid("Resource ID range exhausted".into()));
+        Ok((next(skill)?, next(string.max(self.strings.keys().next_back().copied().unwrap_or(0)))?))
     }
 
     fn next_random_group_id(&mut self) -> Result<i32> {
@@ -358,11 +529,82 @@ impl SummonRepository for InMemoryRepository {
     fn commit(&mut self, request: &CommitRequest) -> Result<CommitResult> {
         // Work on a copy so a failure leaves the data untouched, like a rolled back transaction.
         let mut next = self.clone();
-        let mut result = CommitResult::default();
+        let mut result = CommitResult {
+            inserted_summons: request.summon_inserts.len(),
+            inserted_strings: request.string_inserts.len(),
+            ..Default::default()
+        };
 
+        for text in &request.string_inserts {
+            text.validate().map_err(DataError::Invalid)?;
+            let referenced =
+                next.skills.values().flat_map(|s| &s.fields).any(|f| {
+                    matches!(f.name.as_str(), "text_id" | "tooltip_id") && f.value == FieldValue::I32(text.code)
+                });
+            if referenced || next.strings.insert(text.code, text.value.clone()).is_some() {
+                return Err(DataError::Invalid(format!("String code {} already exists.", text.code)));
+            }
+        }
+        for insert in &request.skill_inserts {
+            insert.validate().map_err(DataError::Invalid)?;
+            let id = insert.skill_id;
+            if next.skills.contains_key(&id) {
+                return Err(DataError::Invalid(format!("Skill {id} already exists. Choose a different ID.")));
+            }
+            let mut fields = insert.record.fields.clone();
+            let template = next.skills.get(&insert.record.skill_id);
+            for field in &mut fields {
+                if field.name.eq_ignore_ascii_case("id") {
+                    field.value = FieldValue::I32(id);
+                } else if !field.kind.is_editable() {
+                    let source = template.and_then(|skill| skill.fields.iter().find(|f| f.name == field.name));
+                    field.value = source
+                        .ok_or_else(|| DataError::NotFound(format!("Template field {}", field.name)))?
+                        .value
+                        .clone();
+                }
+            }
+            let text_from = |column| {
+                let selected = fields.iter().find(|field| field.name == column)?;
+                next.skills.values().find(|skill| {
+                    skill.fields.iter().any(|field| field.name == column && field.value == selected.value)
+                })
+            };
+            let inserted_text = |column: &str| {
+                let field = fields.iter().find(|f| f.name == column)?;
+                let FieldValue::I32(code) = field.value else { return None };
+                next.strings.get(&code).cloned()
+            };
+            let display = SkillDisplay {
+                skill_id: id,
+                skill_name: inserted_text("text_id")
+                    .or_else(|| text_from("text_id").map(|s| s.display.skill_name.clone()))
+                    .unwrap_or_else(|| format!("Skill {id}")),
+                icon_file_name: fields.iter().find(|f| f.name == "icon_file_name").and_then(|field| {
+                    if let FieldValue::Text(text) = &field.value { Some(text.clone()) } else { None }
+                }),
+                tooltip_markup: inserted_text("tooltip_id")
+                    .or_else(|| text_from("tooltip_id").and_then(|s| s.display.tooltip_markup.clone())),
+            };
+            next.skills.insert(id, MemSkill { display, fields });
+            result.inserted_skills += 1;
+        }
+
+        for insert in &request.summon_inserts {
+            next.insert_from_template(insert)?;
+        }
         for tree in &request.trees {
             let target_id = if tree.clone_if_shared {
-                let new_id = next.trees.keys().copied().max().unwrap_or(0).max(0) + 1;
+                let new_id = next
+                    .trees
+                    .keys()
+                    .copied()
+                    .chain(next.summons.values().flat_map(|s| s.skill_tree_ids))
+                    .max()
+                    .unwrap_or(0)
+                    .max(0)
+                    .checked_add(1)
+                    .ok_or_else(|| DataError::Invalid("Tree ID range exhausted.".into()))?;
                 let slot = usize::from(tree.slot);
                 if !(1..=5).contains(&slot) {
                     return Err(DataError::Invalid(format!("Tree slot must be in range 1..5, got {slot}.")));
@@ -395,7 +637,10 @@ impl SummonRepository for InMemoryRepository {
         }
 
         for group in request.random_groups.iter().filter(|g| g.group_id > 0) {
-            next.groups.insert(group.group_id, group.clone());
+            if group.insert_only() && next.groups.contains_key(&group.group_id) {
+                return Err(DataError::Invalid(format!("Random group {} already exists.", group.group_id)));
+            }
+            next.insert_random_group(RandomSkillGroup::new(group.group_id, group.skill_ids().iter().copied()));
             result.updated_random_groups += 1;
         }
 
@@ -406,7 +651,7 @@ impl SummonRepository for InMemoryRepository {
                 .ok_or_else(|| DataError::NotFound(format!("Skill {}", update.skill_id)))?;
             let mut written = 0;
             for change in &update.changes {
-                if !is_sql_identifier(&change.name) || change.name.eq_ignore_ascii_case("id") {
+                if !is_updatable_skill_column(change) {
                     continue;
                 }
                 if let Some(field) = skill.fields.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&change.name)) {
@@ -774,6 +1019,47 @@ mod tests {
         let record = repo.skill_record(40003).unwrap();
         assert_eq!(record.field("var1").unwrap().value, FieldValue::Decimal(Decimal::new(125, 2)));
         assert_eq!(record.field("id").unwrap().value, FieldValue::I32(40003));
+    }
+
+    #[test]
+    fn skill_insert_saves_a_new_record_and_leaves_the_template_unchanged() {
+        use ysm_core::commit::SkillInsert;
+        use ysm_core::review::{ReviewKind, build_review_rows};
+        use ysm_core::session::EditSession;
+
+        let mut repo = InMemoryRepository::demo();
+        let template = repo.skill_record(40003).unwrap();
+        let mut record = template.clone();
+        record.fields.iter_mut().find(|field| field.name == "effect_type").unwrap().value = FieldValue::I32(239);
+        let mut session = EditSession::new();
+        session.stage_skill_insert(SkillInsert { skill_id: 99999, record }).unwrap();
+        assert_eq!(session.pending_skill_record(99999).unwrap().field("id").unwrap().value, FieldValue::I32(99999));
+        session.stage_skill_update(SkillUpdate {
+            skill_id: 99999,
+            changes: vec![FieldChange {
+                name: "effect_type".into(),
+                kind: FieldKind::I32,
+                old: FieldValue::I32(239),
+                new: FieldValue::I32(240),
+            }],
+        });
+        let request = session.build_commit_request();
+        assert!(request.skills.is_empty());
+        let review = build_review_rows(&session, &request);
+        assert_eq!(review.len(), 1);
+        assert_eq!(review[0].kind, ReviewKind::Insert);
+        assert_eq!(review[0].after, "Template #40003 · effect 240");
+
+        assert_eq!(repo.commit(&request).unwrap().inserted_skills, 1);
+        assert_eq!(repo.skill_record(40003).unwrap(), template);
+        let saved = repo.skill_record(99999).unwrap();
+        assert_eq!(saved.field("id").unwrap().value, FieldValue::I32(99999));
+        assert_eq!(saved.field("effect_type").unwrap().value, FieldValue::I32(240));
+        assert_eq!(saved.field("script_text").unwrap().value, FieldValue::Null);
+        assert_eq!(repo.search_skills("99999", 1).unwrap()[0].skill_name, "Ember Lance");
+
+        assert!(repo.commit(&request).is_err());
+        assert_eq!(repo.skill_record(99999).unwrap(), saved);
     }
 
     #[test]

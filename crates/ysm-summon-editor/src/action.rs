@@ -3,16 +3,17 @@
 //! Views never mutate state themselves: they push actions, and
 //! `app::actions` applies them after the frame has been drawn.
 
-use ysm_core::commit::SkillUpdate;
+use ysm_core::commit::{SkillInsert, SkillUpdate};
 use ysm_core::model::{EntryField, SkillDisplay, SummonListItem};
 use ysm_core::random_group::RandomSkillGroup;
 use ysm_core::save_plan::SaveAnswer;
 use ysm_core::scaling_edit::ScalingEditResult;
 use ysm_core::session::TreeRef;
+use ysm_core::value::SkillRecord;
 use ysm_data::AppSettings;
 
 use crate::widgets::toast::ToastKind;
-use crate::worker::Command;
+use crate::worker::{Command, SkillHoverKey};
 
 /// What the skill picker was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,9 +22,20 @@ pub enum PickerPurpose {
     AddRow(TreeRef),
     /// Replace the skill of an existing row.
     ChangeSkill(TreeRef, u64),
+    /// Open the wizard for a skill without changing a skill tree.
+    BrowseSkills,
+    /// Select the source row for a new skill.
+    SkillTemplate,
 }
 
 pub enum Action {
+    OpenAssistant,
+    AskAssistant,
+    ResumeAssistant,
+    ImportAssistant(std::path::PathBuf),
+    ExportAssistant(std::path::PathBuf),
+    PrepareAssistant,
+    ApplyAssistant,
     /// Forward a request to the worker thread (used by dialogs that search).
     Command(Command),
     Toast(ToastKind, String),
@@ -92,6 +104,10 @@ pub enum Action {
 
     // ---- skills, groups, stats ----
     EditSkill(i32),
+    OpenNewSkill(i32),
+    OpenNewSkillDraft(SkillRecord, String),
+    RequestSkillHover(SkillHoverKey, SkillDisplay),
+    StageSkillInsert(SkillInsert),
     StageSkillUpdate(SkillUpdate),
     CreateGroup(TreeRef, u64),
     EditGroup(TreeRef, u64),
@@ -105,6 +121,7 @@ pub enum Action {
 
     // ---- settings ----
     ApplySettings(Box<AppSettings>),
+    DiscardAndSwitchDatabase(Box<AppSettings>),
 
     // ---- save flow ----
     SaveAnswer(SaveAnswer),

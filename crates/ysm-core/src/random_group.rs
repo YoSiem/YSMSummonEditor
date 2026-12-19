@@ -12,16 +12,17 @@ pub const MAX_GROUP_SKILLS: usize = 15;
 pub struct RandomSkillGroup {
     pub group_id: i32,
     skill_ids: Vec<i32>,
+    insert_only: bool,
 }
 
 impl RandomSkillGroup {
     /// Creates a group, normalizing the candidate list.
     pub fn new(group_id: i32, skill_ids: impl IntoIterator<Item = i32>) -> Self {
-        Self { group_id, skill_ids: normalize_ids(skill_ids) }
+        Self { group_id, skill_ids: normalize_ids(skill_ids), insert_only: false }
     }
 
     pub fn empty(group_id: i32) -> Self {
-        Self { group_id, skill_ids: Vec::new() }
+        Self::new(group_id, [])
     }
 
     /// Reads a database row: only the first `use_code` slots are meaningful.
@@ -55,7 +56,17 @@ impl RandomSkillGroup {
 
     /// The same candidates under a different group ID.
     pub fn with_id(&self, group_id: i32) -> Self {
-        Self { group_id, skill_ids: self.skill_ids.clone() }
+        Self { group_id, ..self.clone() }
+    }
+
+    /// A fresh ID must still be free at Save, even if another editor has written since preview.
+    pub fn for_insert(mut self) -> Self {
+        self.insert_only = true;
+        self
+    }
+
+    pub fn insert_only(&self) -> bool {
+        self.insert_only
     }
 }
 

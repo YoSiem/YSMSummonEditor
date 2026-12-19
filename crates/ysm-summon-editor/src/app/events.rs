@@ -23,8 +23,15 @@ impl EditorApp {
             Event::Connected(Ok(server)) => {
                 self.state.connected(server);
                 self.search_summons();
+                if !self.state.session.is_loaded()
+                    && let Some(summon) = self.current_summon.clone()
+                {
+                    self.load_chain(summon);
+                }
             }
             Event::Connected(Err(error)) => {
+                self.state.summons_loading = false;
+                self.state.chain_loading = false;
                 self.state.connection = ConnectionStatus::Failed(error.message.clone());
                 self.state.summons.clear();
                 self.set_status("Database connection failed (see details).");
@@ -35,7 +42,19 @@ impl EditorApp {
                 )));
             }
             // Only the settings dialog cares; it has already seen the event.
-            Event::ConnectionTested(_) | Event::SkillsFound { .. } => {}
+            Event::AssistantReadFinished
+            | Event::Disconnected
+            | Event::ConnectionTested(_)
+            | Event::SkillsFound { .. }
+            | Event::SkillTooltipLoaded { .. }
+            | Event::SkillIdChecked { .. } => {}
+
+            Event::AssistantInputs(result) => self.assistant.receive_inputs(
+                result.map_err(String::from),
+                &self.state,
+                self.chain_generation,
+                self.worker.assistant_reader(),
+            ),
 
             Event::AssetIndexBuilt(index) => {
                 self.state.asset_count = Some(index.len());
@@ -65,6 +84,7 @@ impl EditorApp {
                 }
             }
 
+            Event::DraftTargetLoaded { generation, result } => self.draft_target_loaded(generation, result),
             Event::ChainLoaded { generation, summon, result } => {
                 if generation != self.chain_generation {
                     return;
@@ -117,6 +137,28 @@ impl EditorApp {
                     error,
                 ))),
             },
+
+            Event::SkillTemplateLoaded { skill_id, draft_name, result } => match result {
+                Ok(record) => {
+                    let session = &self.state.session;
+                    let (record, name) = match draft_name {
+                        Some(name) => (record, name),
+                        None => (session.overlay_template(record), session.skill_name(skill_id)),
+                    };
+                    let dialog = SkillEditDialog::new_skill(record, name);
+                    self.push_dialog(Dialog::SkillEdit(Box::new(dialog)));
+                    self.set_status(format!("Skill template {skill_id} ready."));
+                }
+                Err(error) => self.push_dialog(Dialog::message(MessageDialog::error(
+                    "New skill",
+                    "Could not load the skill template.",
+                    error,
+                ))),
+            },
+
+            Event::SkillHoverLoaded { key, generation, result } => {
+                self.state.hover_tooltips.complete(key, generation, result);
+            }
 
             Event::ScalingLoaded(Ok(data)) => {
                 let mut db = data.current;

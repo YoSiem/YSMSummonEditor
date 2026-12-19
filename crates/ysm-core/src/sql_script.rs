@@ -4,14 +4,25 @@
 //! statement, and runs as a single transaction. IDs of cloned trees and stat
 //! rows are allocated by the script itself at execution time.
 
+mod creation;
+pub use creation::{string_inserts, summon_inserts};
+
 use std::fmt::Write;
 
 use crate::commit::{
-    CommitRequest, StatCommit, TreeCommit, is_sql_identifier, is_updatable_skill_column, tree_slot_column,
+    CommitRequest, SkillInsert, StatCommit, TreeCommit, is_sql_identifier, is_updatable_skill_column, tree_slot_column,
 };
 use crate::model::{SkillTreeEntry, Stat};
 use crate::random_group::RandomSkillGroup;
 use crate::value::FieldValue;
+
+/// Empty trees reserve their ID through a summon slot even without any skill rows.
+pub const SQL_SERVER_NEXT_TREE_ID: &str = "SELECT ISNULL(MAX(tree_id), 0) + 1 FROM (
+    SELECT MAX(skill_tree_id) AS tree_id FROM SkillTreeResource WITH (UPDLOCK, HOLDLOCK)
+    UNION ALL SELECT MAX(slots.tree_id) FROM SummonResource s WITH (UPDLOCK, HOLDLOCK)
+    CROSS APPLY (VALUES (s.skill_tree1_id), (s.skill_tree2_id), (s.skill_tree3_id),
+                        (s.skill_tree4_id), (s.skill_tree5_id)) slots(tree_id)
+) used";
 
 const TREE_COLUMNS: &str = "skill_tree_id, skill_id, skill_group_id, min_skill_lv, max_skill_lv, lv, job_lv, \
      need_skill_id_1, need_skill_lv_1, need_skill_id_2, need_skill_lv_2, need_skill_id_3, need_skill_lv_3, \
@@ -30,14 +41,24 @@ pub fn render_mariadb_script(request: &CommitRequest, generated_at: &str) -> Str
 }
 
 pub fn mariadb_batch(request: &CommitRequest) -> String {
+    mariadb_write_block(request, true)
+}
+
+/// The caller may already hold a serializable transaction while rechecking the review.
+pub fn mariadb_write_block(request: &CommitRequest, own_transaction: bool) -> String {
     let mut sql = String::from(
         "BEGIN NOT ATOMIC\n\
          DECLARE new_tree_id INT;\n\
-         DECLARE new_stat_id INT;\n\
-         DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;\n\
-         SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n\
-         START TRANSACTION;\n",
+         DECLARE new_stat_id INT;\n",
     );
+    if own_transaction {
+        sql.push_str("DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nSTART TRANSACTION;\n");
+    }
+    sql.push_str(&string_inserts(&request.string_inserts, true));
+    for insert in &request.skill_inserts {
+        write_skill_insert(&mut sql, insert, true);
+    }
+    sql.push_str(&summon_inserts(&request.summon_inserts, true));
     for tree in &request.trees {
         let target = if tree.clone_if_shared {
             let Some(column) = tree_slot_column(tree.slot) else {
@@ -117,11 +138,14 @@ pub fn mariadb_batch(request: &CommitRequest) -> String {
         let values = slots.map(|value| value.to_string()).join(", ");
         let id = group.group_id;
         let use_code = group.use_code();
-        let _ = writeln!(
+        let _ = write!(
             sql,
-            "INSERT INTO SummonRandomSkillResource (sid, use_code, {columns}) VALUES ({id}, {use_code}, {values})
-             ON DUPLICATE KEY UPDATE use_code = {use_code}, {assignments};"
+            "INSERT INTO SummonRandomSkillResource (sid, use_code, {columns}) VALUES ({id}, {use_code}, {values})"
         );
+        if !group.insert_only() {
+            let _ = write!(sql, " ON DUPLICATE KEY UPDATE use_code = {use_code}, {assignments}");
+        }
+        sql.push_str(";\n");
     }
     for skill in &request.skills {
         let assignments: Vec<_> = skill
@@ -134,7 +158,10 @@ pub fn mariadb_batch(request: &CommitRequest) -> String {
             let _ = writeln!(sql, "UPDATE SkillResource SET {} WHERE id = {};", assignments.join(", "), skill.skill_id);
         }
     }
-    sql.push_str("COMMIT;\nEND");
+    if own_transaction {
+        sql.push_str("COMMIT;\n");
+    }
+    sql.push_str("END");
     sql
 }
 
@@ -168,7 +195,13 @@ pub fn render_script(request: &CommitRequest, generated_at: &str) -> String {
     let _ = writeln!(w);
     let _ = writeln!(w, "SET XACT_ABORT ON;");
     let _ = writeln!(w, "BEGIN TRANSACTION;");
+    w.push_str(&string_inserts(&request.string_inserts, false));
 
+    for insert in &request.skill_inserts {
+        let _ = writeln!(w);
+        write_skill_insert(w, insert, false);
+    }
+    w.push_str(&summon_inserts(&request.summon_inserts, false));
     let mut clone_index = 0;
     for tree in &request.trees {
         let _ = writeln!(w);
@@ -219,6 +252,79 @@ pub fn render_script(request: &CommitRequest, generated_at: &str) -> String {
     sql
 }
 
+/// SQL Server runs the same insert in a driver-managed transaction.
+pub fn sql_server_skill_insert(insert: &SkillInsert) -> String {
+    let mut sql = String::new();
+    write_skill_insert(&mut sql, insert, false);
+    sql
+}
+
+fn write_skill_insert(sql: &mut String, insert: &SkillInsert, mariadb: bool) {
+    let raise = |sql: &mut String, message: &str| {
+        if mariadb {
+            let _ = writeln!(sql, "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}';");
+        } else {
+            let _ = writeln!(sql, "THROW 50001, N'{message}', 1;");
+        }
+    };
+    if insert.validate().is_err() {
+        raise(sql, "The new skill ID or skill columns are invalid.");
+        return;
+    }
+
+    let id = insert.skill_id;
+    let source = insert.record.skill_id;
+    let quote = |column: &str| if mariadb { format!("`{column}`") } else { format!("[{column}]") };
+    let id_column = quote("id");
+    let table = quote("SkillResource");
+    let lock = if mariadb { "" } else { " WITH (UPDLOCK, HOLDLOCK)" };
+    let then = if mariadb { " THEN" } else { "" };
+    let _ = writeln!(sql, "-- New skill {id}, using skill {source} as the template");
+    let _ = writeln!(sql, "IF EXISTS (SELECT 1 FROM {table}{lock} WHERE {id_column} = {id}){then}");
+    raise(sql, &format!("Skill {id} already exists. Choose a different ID."));
+    if mariadb {
+        let _ = writeln!(sql, "END IF;");
+    }
+
+    let mut columns = vec![id_column.clone()];
+    let mut values = vec![id.to_string()];
+    let mut needs_source = false;
+    for field in insert.columns() {
+        let quoted = quote(&field.name);
+        let value = if !field.kind.is_editable() {
+            // Preserve binary, GUID and other types the UI cannot round-trip as typed values.
+            needs_source = true;
+            format!("src.{quoted}")
+        } else {
+            match &field.value {
+                // A decimal literal cannot represent the full float range in either engine.
+                FieldValue::F32(value) => format!("{value:e}"),
+                FieldValue::F64(value) => format!("{value:e}"),
+                value if mariadb => mariadb_literal(value),
+                value => value.sql_literal(),
+            }
+        };
+        columns.push(quoted);
+        values.push(value);
+    }
+    let columns = columns.join(", ");
+    let values = values.join(", ");
+    if needs_source {
+        let _ = writeln!(
+            sql,
+            "INSERT INTO {table} ({columns}) SELECT {values} FROM {table} src WHERE src.{id_column} = {source};"
+        );
+        let affected = if mariadb { "ROW_COUNT()" } else { "@@ROWCOUNT" };
+        let _ = writeln!(sql, "IF {affected} <> 1{then}");
+        raise(sql, &format!("Could not copy the read-only columns from skill {source}."));
+        if mariadb {
+            let _ = writeln!(sql, "END IF;");
+        }
+    } else {
+        let _ = writeln!(sql, "INSERT INTO {table} ({columns}) VALUES ({values});");
+    }
+}
+
 fn write_tree(w: &mut String, tree: &TreeCommit, clone_index: &mut u32) {
     let target = if tree.clone_if_shared {
         *clone_index += 1;
@@ -228,15 +334,7 @@ fn write_tree(w: &mut String, tree: &TreeCommit, clone_index: &mut u32) {
             "-- Summon {} slot {}: clone shared skill tree {} for this summon only",
             tree.summon_id, tree.slot, tree.original_tree_id
         );
-        let _ = writeln!(
-            w,
-            "DECLARE {variable} int = (SELECT ISNULL(MAX(skill_tree_id), 0) + 1 FROM SkillTreeResource WITH (UPDLOCK, HOLDLOCK));"
-        );
-        if *clone_index > 1 {
-            // An earlier clone without rows would otherwise be handed the same ID.
-            let previous = format!("@NewTreeId{}", *clone_index - 1);
-            let _ = writeln!(w, "IF {variable} <= {previous} SET {variable} = {previous} + 1;");
-        }
+        let _ = writeln!(w, "DECLARE {variable} int = ({SQL_SERVER_NEXT_TREE_ID});");
         match tree_slot_column(tree.slot) {
             Some(column) => {
                 let _ = writeln!(w, "UPDATE SummonResource SET [{column}] = {variable} WHERE id = {};", tree.summon_id);
@@ -316,14 +414,16 @@ fn write_random_group(w: &mut String, group: &RandomSkillGroup) {
     let values: Vec<String> = slots.iter().map(i32::to_string).collect();
 
     let _ = writeln!(w, "-- Random skill group {id}");
-    let _ = writeln!(w, "IF EXISTS (SELECT 1 FROM [SummonRandomSkillResource] WHERE [sid] = {id})");
-    let _ = writeln!(
-        w,
-        "    UPDATE [SummonRandomSkillResource] SET [use_code] = {}, {} WHERE [sid] = {id};",
-        group.use_code(),
-        assignments.join(", ")
-    );
-    let _ = writeln!(w, "ELSE");
+    if !group.insert_only() {
+        let _ = writeln!(w, "IF EXISTS (SELECT 1 FROM [SummonRandomSkillResource] WHERE [sid] = {id})");
+        let _ = writeln!(
+            w,
+            "    UPDATE [SummonRandomSkillResource] SET [use_code] = {}, {} WHERE [sid] = {id};",
+            group.use_code(),
+            assignments.join(", ")
+        );
+        let _ = writeln!(w, "ELSE");
+    }
     let _ = writeln!(
         w,
         "    INSERT INTO [SummonRandomSkillResource] ([sid], [use_code], {}) VALUES ({id}, {}, {});",
@@ -372,10 +472,10 @@ mod tests {
         let request = CommitRequest { trees: vec![tree(true, vec![entry]), tree(true, vec![])], ..Default::default() };
         let sql = render_script(&request, "now");
 
-        assert!(sql.contains("DECLARE @NewTreeId1 int = (SELECT ISNULL(MAX(skill_tree_id), 0) + 1"));
+        assert!(sql.contains(&format!("DECLARE @NewTreeId1 int = ({SQL_SERVER_NEXT_TREE_ID});")));
         assert!(sql.contains("UPDATE SummonResource SET [skill_tree2_id] = @NewTreeId1 WHERE id = 3;"));
         assert!(sql.contains("VALUES (@NewTreeId1, 0, 0, 1, 1, 1, 1,"));
-        assert!(sql.contains("IF @NewTreeId2 <= @NewTreeId1 SET @NewTreeId2 = @NewTreeId1 + 1;"));
+        assert!(sql.contains(&format!("DECLARE @NewTreeId2 int = ({SQL_SERVER_NEXT_TREE_ID});")));
         assert!(!sql.contains("DELETE FROM SkillTreeResource"));
     }
 

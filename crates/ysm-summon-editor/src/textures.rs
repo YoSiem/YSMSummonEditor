@@ -121,6 +121,20 @@ impl TextureStore {
         self.texture(Kind::Icon, file_name).map_or(fallback, |texture| texture.id())
     }
 
+    pub fn tooltip_element(&mut self, element: usize) -> Option<TextureId> {
+        // These are the single-frame assets referenced by ui_frame.spr.
+        const NAMES: [&str; 7] = [
+            "static_tooltip_symbolnormal.tga",
+            "static_tooltip_symbolfire.tga",
+            "static_tooltip_symbolwater.tga",
+            "static_tooltip_symbolwind.tga",
+            "static_tooltip_symbolearth.tga",
+            "static_tooltip_symbollightness.tga",
+            "static_tooltip_symboldarkness.tga",
+        ];
+        self.texture(Kind::Icon, NAMES.get(element).copied()).map(TextureHandle::id)
+    }
+
     /// A summon illustration, once loaded.
     pub fn illustration(&mut self, file_name: Option<&str>) -> Option<&TextureHandle> {
         self.texture(Kind::Illustration, file_name)

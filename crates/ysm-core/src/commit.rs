@@ -4,7 +4,27 @@ use rust_decimal::Decimal;
 
 use crate::model::{STAT_COUNT, SkillTreeEntry, StatBlock};
 use crate::random_group::RandomSkillGroup;
-use crate::value::{FieldKind, FieldValue};
+use crate::value::{FieldKind, FieldValue, SkillField, SkillRecord};
+
+/// A new localized text in the connected database's StringResource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringInsert {
+    pub code: i32,
+    pub value: String,
+}
+
+impl StringInsert {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.code <= 0
+            || self.value.trim().is_empty()
+            || self.value.encode_utf16().count() > 3072
+            || self.value.contains('\0')
+        {
+            return Err("New text requires a positive code and 1–3072 characters.".into());
+        }
+        Ok(())
+    }
+}
 
 /// Identifies one skill tree slot of one summon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -46,6 +66,48 @@ pub struct SkillUpdate {
     pub changes: Vec<FieldChange>,
 }
 
+impl SkillUpdate {
+    /// Apply staged values to a preview or template without changing its identity.
+    pub fn apply_to(&self, record: &mut SkillRecord) {
+        for change in self.changes.iter().filter(|change| is_updatable_skill_column(change)) {
+            if let Some(field) = record.fields.iter_mut().find(|field| field.name.eq_ignore_ascii_case(&change.name)) {
+                field.value = change.new.clone();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillInsert {
+    pub skill_id: i32,
+    /// The template ID and the final values to insert. Its id column is replaced by `skill_id`.
+    pub record: SkillRecord,
+}
+
+impl SkillInsert {
+    pub fn columns(&self) -> impl Iterator<Item = &SkillField> {
+        self.record.fields.iter().filter(|field| !field.name.eq_ignore_ascii_case("id"))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.skill_id <= 0 || self.record.skill_id <= 0 || self.skill_id == self.record.skill_id {
+            return Err("Choose a new positive skill ID different from the template ID.".to_owned());
+        }
+        let mut names = std::collections::HashSet::new();
+        for field in self.columns() {
+            if !is_sql_identifier(&field.name) || !names.insert(field.name.to_ascii_lowercase()) {
+                return Err(format!("Cannot copy skill column {:?}.", field.name));
+            }
+            if matches!(&field.value, FieldValue::F32(value) if !value.is_finite())
+                || matches!(&field.value, FieldValue::F64(value) if !value.is_finite())
+            {
+                return Err(format!("Skill column {:?} requires a finite number.", field.name));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatCommit {
     pub summon_id: i32,
@@ -63,7 +125,10 @@ pub struct LevelBonusUpsert {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CommitRequest {
+    pub summon_inserts: Vec<crate::summon_creation::SummonInsert>,
+    pub string_inserts: Vec<StringInsert>,
     pub trees: Vec<TreeCommit>,
+    pub skill_inserts: Vec<SkillInsert>,
     pub skills: Vec<SkillUpdate>,
     pub stats: Vec<StatCommit>,
     pub level_bonuses: Vec<LevelBonusUpsert>,
@@ -72,7 +137,10 @@ pub struct CommitRequest {
 
 impl CommitRequest {
     pub fn is_empty(&self) -> bool {
-        self.trees.is_empty()
+        self.summon_inserts.is_empty()
+            && self.string_inserts.is_empty()
+            && self.trees.is_empty()
+            && self.skill_inserts.is_empty()
             && self.skills.is_empty()
             && self.stats.is_empty()
             && self.level_bonuses.is_empty()
@@ -82,7 +150,10 @@ impl CommitRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CommitResult {
+    pub inserted_summons: usize,
+    pub inserted_strings: usize,
     pub updated_trees: usize,
+    pub inserted_skills: usize,
     pub updated_skills: usize,
     pub updated_random_groups: usize,
 }

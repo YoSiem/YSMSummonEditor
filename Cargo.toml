@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ysm-core", "crates/ysm-data", "crates/ysm-summon-editor"]
+members = ["crates/ysm-agent", "crates/ysm-core", "crates/ysm-data", "crates/ysm-summon-editor"]
 
 [workspace.package]
 version = "0.1.2-alpha"
@@ -13,6 +13,7 @@ repository = "https://github.com/YoSiem/YSMSummonEditor"
 [workspace.dependencies]
 ysm-core = { path = "crates/ysm-core" }
 ysm-data = { path = "crates/ysm-data" }
+ysm-agent = { path = "crates/ysm-agent" }
 
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 thiserror = "2"

@@ -29,6 +29,7 @@ use ysm_core::value::SkillRecord;
 
 use self::read::{ReadClient, connect_mariadb, mariadb_error};
 use crate::settings::{DatabaseEngine, DbSettings};
+use crate::skill_tooltips::{SkillTooltipData, SkillTooltipQuery};
 use crate::{DataError, Result, SummonRepository};
 
 type SqlClient = Client<Compat<TcpStream>>;
@@ -58,6 +59,7 @@ pub struct SqlRepository {
     timeouts: Timeouts,
     client: Option<ReadClient>,
     last_used: Instant,
+    guarded: bool,
 }
 
 pub type MssqlRepository = SqlRepository;
@@ -73,14 +75,15 @@ impl SqlRepository {
             return Err(DataError::NotConfigured);
         }
         let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
-        Ok(Self { runtime, settings, timeouts, client: None, last_used: Instant::now() })
+        Ok(Self { runtime, settings, timeouts, client: None, last_used: Instant::now(), guarded: false })
     }
 
     /// Runs one database operation, opening the connection first when needed.
     fn run<T>(&mut self, operation: impl AsyncFnOnce(&mut ReadClient) -> Result<T>) -> Result<T> {
-        let Self { runtime, settings, timeouts, client, last_used } = self;
+        let Self { runtime, settings, timeouts, client, last_used, guarded } = self;
         runtime.block_on(async {
             if let Some(existing) = client.as_mut()
+                && !*guarded
                 && last_used.elapsed() > IDLE_CHECK_AFTER
                 && !existing.is_alive().await
             {
@@ -90,6 +93,9 @@ impl SqlRepository {
             let connection = match client {
                 Some(connection) => connection,
                 None => {
+                    if *guarded {
+                        return Err(DataError::Connection("The reviewed transaction lost its connection.".into()));
+                    }
                     let connection = match settings.engine {
                         DatabaseEngine::SqlServer => {
                             ReadClient::SqlServer(Box::new(connect(settings, *timeouts).await?), timeouts.command)
@@ -177,6 +183,9 @@ fn describe(error: &tiberius::error::Error) -> String {
 
 /// Rejects requests that cannot be expressed in SQL before a transaction is opened.
 fn validate(request: &CommitRequest) -> Result<()> {
+    for insert in &request.skill_inserts {
+        insert.validate().map_err(DataError::Invalid)?;
+    }
     match request.trees.iter().find(|t| t.clone_if_shared && tree_slot_column(t.slot).is_none()) {
         Some(tree) => Err(DataError::Invalid(format!("Tree slot must be in range 1..5, got {}.", tree.slot))),
         None => Ok(()),
@@ -184,6 +193,43 @@ fn validate(request: &CommitRequest) -> Result<()> {
 }
 
 impl SummonRepository for SqlRepository {
+    fn target_label(&self) -> String {
+        format!("{} {}", self.settings.engine.label(), self.settings.display_target())
+    }
+
+    fn commit_reviewed(
+        &mut self,
+        prepare: &mut dyn FnMut(&mut dyn SummonRepository) -> Result<CommitRequest>,
+    ) -> Result<CommitResult> {
+        self.run(async |c| {
+            c.simple_query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE").await?;
+            c.simple_query(if c.is_mariadb() { "START TRANSACTION" } else { "BEGIN TRANSACTION" }).await?;
+            Ok(())
+        })?;
+        self.guarded = true;
+        let result = prepare(self).and_then(|request| self.commit(&request)).and_then(|result| {
+            self.run(async |c| {
+                c.simple_query("COMMIT").await?;
+                Ok(())
+            })?;
+            Ok(result)
+        });
+        if result.is_err() && self.client.is_some() {
+            let rollback = self.run(async |c| {
+                c.simple_query("ROLLBACK").await?;
+                Ok(())
+            });
+            if rollback.is_err() {
+                self.client = None;
+            }
+        }
+        self.guarded = false;
+        // SQL Server's isolation level survives COMMIT. Release this connection after a guarded write.
+        if self.settings.engine == DatabaseEngine::SqlServer {
+            self.client = None;
+        }
+        result
+    }
     fn test_connection(&mut self) -> Result<String> {
         self.run(async |c| queries::server_version(c).await)
     }
@@ -192,12 +238,30 @@ impl SummonRepository for SqlRepository {
         self.run(async |c| queries::summon_by_id(c, summon_id).await)
     }
 
+    fn summon_creation_context(
+        &mut self,
+        template_id: i32,
+    ) -> Result<ysm_core::summon_creation::SummonCreationContext> {
+        self.run(async |c| queries::summon_creation_context(c, template_id).await)
+    }
+
     fn summons_by_card_id(&mut self, card_id: i32) -> Result<Vec<SummonListItem>> {
         self.run(async |c| queries::summons_by_card_id(c, card_id).await)
     }
 
     fn search_summons(&mut self, filter: &SummonListFilter) -> Result<Vec<SummonListItem>> {
         self.run(async |c| queries::search_summons(c, filter).await)
+    }
+
+    fn growth_model(&self) -> ysm_core::scaling::GrowthModel {
+        match self.settings.engine {
+            DatabaseEngine::MariaDb => ysm_core::scaling::GrowthModel::Aurumis,
+            DatabaseEngine::SqlServer => ysm_core::scaling::GrowthModel::Legacy,
+        }
+    }
+
+    fn summon_profiles(&mut self, id: Option<i32>) -> Result<Vec<crate::repository::SummonProfile>> {
+        self.run(async |c| queries::summon_profiles(c, id).await)
     }
 
     fn skill_tree_entries(&mut self, skill_tree_id: i32) -> Result<Vec<SkillTreeEntry>> {
@@ -218,6 +282,26 @@ impl SummonRepository for SqlRepository {
             .ok_or_else(|| DataError::NotFound(format!("Skill {skill_id}")))
     }
 
+    fn skill_edit_record(&mut self, skill_id: i32) -> Result<SkillRecord> {
+        self.run(async |client| queries::editable_skill(client, skill_id, false).await)?
+            .ok_or_else(|| DataError::NotFound(format!("Skill {skill_id}")))
+    }
+
+    fn skill_tooltip_data(&mut self, query: &SkillTooltipQuery) -> Result<SkillTooltipData> {
+        self.run(async |client| queries::skill_tooltip_data(client, query).await)
+    }
+    fn string_values(&mut self, codes: &[i32]) -> Result<HashMap<i32, String>> {
+        if codes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.run(async |client| queries::tooltip_strings(client, codes.to_vec()).await)
+    }
+
+    fn skill_template(&mut self, skill_id: i32) -> Result<SkillRecord> {
+        self.run(async |c| queries::skill_template(c, skill_id).await)?
+            .ok_or_else(|| DataError::NotFound(format!("Skill template {skill_id}")))
+    }
+
     fn skill_display(&mut self, skill_ids: &[i32]) -> Result<HashMap<i32, SkillDisplay>> {
         if skill_ids.is_empty() {
             return Ok(HashMap::new());
@@ -226,7 +310,11 @@ impl SummonRepository for SqlRepository {
     }
 
     fn search_skills(&mut self, text: &str, limit: usize) -> Result<Vec<SkillDisplay>> {
-        self.run(async |c| queries::search_skills(c, text, limit).await)
+        self.search_skill_donors(text, None, limit)
+    }
+
+    fn search_skill_donors(&mut self, text: &str, effect_type: Option<i32>, limit: usize) -> Result<Vec<SkillDisplay>> {
+        self.run(async |c| queries::search_skills(c, text, effect_type, limit).await)
     }
 
     fn random_groups(&mut self, group_ids: &[i32]) -> Result<HashMap<i32, RandomSkillGroup>> {
@@ -234,6 +322,10 @@ impl SummonRepository for SqlRepository {
             return Ok(HashMap::new());
         }
         self.run(async |c| queries::random_groups(c, group_ids).await)
+    }
+
+    fn next_assistant_ids(&mut self) -> Result<(i32, i32)> {
+        self.run(async |c| queries::next_assistant_ids(c).await)
     }
 
     fn next_random_group_id(&mut self) -> Result<i32> {
@@ -279,15 +371,21 @@ impl SummonRepository for SqlRepository {
         use mysql::prelude::Queryable;
 
         validate(request)?;
+        let guarded = self.guarded;
         self.run(async |client| match client {
             ReadClient::SqlServer(client, timeout) => {
-                commit::commit(client, request).await.map_err(|error| classify(&error, *timeout))
+                let result =
+                    if guarded { commit::apply(client, request).await } else { commit::commit(client, request).await };
+                result.map_err(|error| classify(&error, *timeout))
             }
             ReadClient::MariaDb(client) => {
-                let sql = ysm_core::sql_script::mariadb_batch(request);
+                let sql = ysm_core::sql_script::mariadb_write_block(request, !guarded);
                 client.query_drop(sql).map_err(mariadb_error)?;
                 Ok(CommitResult {
+                    inserted_summons: request.summon_inserts.len(),
+                    inserted_strings: request.string_inserts.len(),
                     updated_trees: request.trees.len(),
+                    inserted_skills: request.skill_inserts.len(),
                     updated_skills: request
                         .skills
                         .iter()

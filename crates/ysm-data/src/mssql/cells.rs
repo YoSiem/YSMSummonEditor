@@ -103,6 +103,13 @@ impl Cells {
         cell_bool(&self.next()).unwrap_or(false)
     }
 
+    pub(super) fn opt_i32(&mut self) -> Option<i32> {
+        cell_i32(&self.next())
+    }
+    pub(super) fn opt_decimal(&mut self) -> Option<Decimal> {
+        cell_decimal(&self.next())
+    }
+
     pub(super) fn decimal(&mut self) -> Decimal {
         cell_decimal(&self.next()).unwrap_or(Decimal::ZERO)
     }

@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+fs4 = "0.13"
+tempfile = "3"
 ysm-core.workspace = true
 rust_decimal.workspace = true
 thiserror.workspace = true

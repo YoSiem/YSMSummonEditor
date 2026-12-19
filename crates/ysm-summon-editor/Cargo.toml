@@ -9,9 +9,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ysm-agent.workspace = true
 ysm-core.workspace = true
 ysm-data.workspace = true
 rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+sha2 = "0.10"
 
 eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts"] }
 egui_extras = { version = "0.36", default-features = false }

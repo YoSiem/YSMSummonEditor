@@ -1,6 +1,6 @@
 //! The edit session: everything the user has loaded and staged.
 //!
-//! All mutations of skill trees and random groups go through
+//! Changes to skill trees, skills and random groups go through
 //! [`EditSession`], which keeps an undo history and can turn the staged state
 //! into a [`CommitRequest`]. The session never talks to the database; it
 //! reports which skills and groups it still needs (`take_missing_*`) and the
@@ -10,12 +10,13 @@ mod tree;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::commit::{CommitRequest, SkillUpdate, TreeCommit};
+use crate::commit::{CommitRequest, SkillInsert, SkillUpdate, TreeCommit};
 use crate::model::{
     EntryField, EvolutionChain, STAGE_COUNT, SkillDisplay, SkillTreeEntry, StatScalingSnapshot, TREE_SLOTS,
 };
 use crate::random_group::RandomSkillGroup;
 use crate::scaling_edit::{LevelBonusEdit, ScalingEditResult, StatEdit};
+use crate::value::{FieldValue, SkillRecord};
 
 pub use tree::{EffectiveGroup, EffectiveRow, EntryRow, StageState, TreeChange, TreeChangeKind, TreeRef, TreeState};
 
@@ -44,15 +45,23 @@ pub enum GroupState {
     Loading,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
+    summon_inserts: Vec<crate::summon_creation::SummonInsert>,
+    string_inserts: Vec<crate::commit::StringInsert>,
     rows: Vec<Vec<EntryRow>>,
     pending_groups: BTreeMap<i32, RandomSkillGroup>,
     manual_groups: HashSet<i32>,
+    pending_skill_inserts: BTreeMap<i32, (SkillInsert, SkillDisplay)>,
+    pending_skills: BTreeMap<i32, SkillUpdate>,
+    pending_stats: BTreeMap<i32, StatEdit>,
+    pending_bonuses: BTreeMap<i32, LevelBonusEdit>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct EditSession {
+    summon_inserts: Vec<crate::summon_creation::SummonInsert>,
+    string_inserts: Vec<crate::commit::StringInsert>,
     chain: Option<EvolutionChain>,
     stages: Vec<StageState>,
 
@@ -66,6 +75,7 @@ pub struct EditSession {
     manual_groups: HashSet<i32>,
 
     pending_groups: BTreeMap<i32, RandomSkillGroup>,
+    pending_skill_inserts: BTreeMap<i32, (SkillInsert, SkillDisplay)>,
     pending_skills: BTreeMap<i32, SkillUpdate>,
     pending_stats: BTreeMap<i32, StatEdit>,
     pending_bonuses: BTreeMap<i32, LevelBonusEdit>,
@@ -73,6 +83,7 @@ pub struct EditSession {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     next_uid: u64,
+    batching: bool,
 }
 
 impl EditSession {
@@ -140,6 +151,12 @@ impl EditSession {
         self.chain.is_some()
     }
 
+    /// Replies queued on a prior connection will be ignored. Retry any lookups still missing.
+    pub fn retry_missing_lookups(&mut self) {
+        self.requested_skills.clear();
+        self.requested_groups.clear();
+    }
+
     pub fn chain(&self) -> Option<&EvolutionChain> {
         self.chain.as_ref()
     }
@@ -174,11 +191,14 @@ impl EditSession {
     // ---- skill display -----------------------------------------------------
 
     pub fn skill_display(&self, skill_id: i32) -> Option<&SkillDisplay> {
-        self.skill_display.get(&skill_id)
+        self.pending_skill_inserts
+            .get(&skill_id)
+            .map(|(_, display)| display)
+            .or_else(|| self.skill_display.get(&skill_id))
     }
 
     pub fn skill_name(&self, skill_id: i32) -> String {
-        self.skill_display.get(&skill_id).map_or_else(|| format!("Skill {skill_id}"), |d| d.skill_name.clone())
+        self.skill_display(skill_id).map_or_else(|| format!("Skill {skill_id}"), |d| d.skill_name.clone())
     }
 
     /// Skill IDs that need a display lookup and have not been asked for yet.
@@ -186,7 +206,7 @@ impl EditSession {
         let mut missing: Vec<i32> = self
             .referenced_skill_ids()
             .into_iter()
-            .filter(|id| !self.skill_display.contains_key(id) && !self.requested_skills.contains(id))
+            .filter(|&id| self.skill_display(id).is_none() && !self.requested_skills.contains(&id))
             .collect();
         missing.sort_unstable();
         self.requested_skills.extend(missing.iter().copied());
@@ -195,6 +215,9 @@ impl EditSession {
 
     pub fn ingest_skill_display(&mut self, found: impl IntoIterator<Item = SkillDisplay>) {
         for display in found {
+            if self.pending_skill_inserts.contains_key(&display.skill_id) {
+                continue;
+            }
             self.requested_skills.insert(display.skill_id);
             self.skill_display.insert(display.skill_id, display);
         }
@@ -295,7 +318,7 @@ impl EditSession {
     /// Appends a row to a tree; `skill_id` may be `0` for an empty row.
     pub fn add_row(&mut self, tree: TreeRef, skill_id: i32) -> Option<u64> {
         let state = self.tree(tree).filter(|t| t.is_editable())?;
-        let next_lv = state.rows.iter().map(|r| r.entry.lv).max().map_or(1, |lv| lv + 1);
+        let next_lv = state.rows.iter().map(|r| r.entry.lv).max().map_or(1, |lv| lv.saturating_add(1));
         let mut entry = SkillTreeEntry::new_row(state.tree_id, next_lv);
         entry.skill_id = skill_id.max(0);
 
@@ -380,6 +403,7 @@ impl EditSession {
 
     /// Stages a new version of a random group.
     pub fn stage_random_group(&mut self, group: RandomSkillGroup) {
+        let group = self.keep_group_insert_mode(group);
         if group.group_id <= 0 || self.pending_groups.get(&group.group_id) == Some(&group) {
             return;
         }
@@ -390,6 +414,7 @@ impl EditSession {
 
     /// Stages a group and points a row at it, as one undo step.
     pub fn attach_group(&mut self, tree: TreeRef, uid: u64, group: RandomSkillGroup) -> bool {
+        let group = self.keep_group_insert_mode(group);
         if group.group_id <= 0 || self.tree(tree).and_then(|t| t.row(uid)).is_none() {
             return false;
         }
@@ -405,6 +430,14 @@ impl EditSession {
 
     pub fn detach_group(&mut self, tree: TreeRef, uid: u64) -> bool {
         self.set_field(tree, uid, EntryField::SkillGroupId, 0)
+    }
+
+    fn keep_group_insert_mode(&self, group: RandomSkillGroup) -> RandomSkillGroup {
+        if self.pending_groups.get(&group.group_id).is_some_and(RandomSkillGroup::insert_only) {
+            group.for_insert()
+        } else {
+            group
+        }
     }
 
     fn stage_rows(&self, stage: u8) -> impl Iterator<Item = &EntryRow> {
@@ -428,27 +461,61 @@ impl EditSession {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
+            summon_inserts: self.summon_inserts.clone(),
+            string_inserts: self.string_inserts.clone(),
             rows: self.trees().map(|t| t.rows.clone()).collect(),
             pending_groups: self.pending_groups.clone(),
             manual_groups: self.manual_groups.clone(),
+            pending_skill_inserts: self.pending_skill_inserts.clone(),
+            pending_skills: self.pending_skills.clone(),
+            pending_stats: self.pending_stats.clone(),
+            pending_bonuses: self.pending_bonuses.clone(),
         }
     }
 
     fn restore(&mut self, snapshot: Snapshot) {
-        let Snapshot { rows, pending_groups, manual_groups } = snapshot;
-        for (state, rows) in self.stages.iter_mut().flat_map(|s| &mut s.trees).zip(rows) {
+        for (state, rows) in self.stages.iter_mut().flat_map(|s| &mut s.trees).zip(snapshot.rows) {
             state.rows = rows;
         }
-        self.pending_groups = pending_groups;
-        self.manual_groups = manual_groups;
+        self.summon_inserts = snapshot.summon_inserts;
+        self.string_inserts = snapshot.string_inserts;
+        self.pending_groups = snapshot.pending_groups;
+        self.manual_groups = snapshot.manual_groups;
+        self.pending_skill_inserts = snapshot.pending_skill_inserts;
+        self.pending_skills = snapshot.pending_skills;
+        self.pending_stats = snapshot.pending_stats;
+        self.pending_bonuses = snapshot.pending_bonuses;
     }
 
     fn checkpoint(&mut self) {
+        if self.batching {
+            return;
+        }
         self.undo.push(self.snapshot());
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// Applies related edits atomically and records a single undo step.
+    pub fn transaction<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        // Histories can contain hundreds of large snapshots. Only copy working data.
+        let undo = std::mem::take(&mut self.undo);
+        let redo = std::mem::take(&mut self.redo);
+        let mut draft = self.clone();
+        self.undo = undo;
+        self.redo = redo;
+        draft.batching = true;
+        let value = edit(&mut draft)?;
+        if self.snapshot() != draft.snapshot() {
+            self.checkpoint();
+            draft.batching = self.batching;
+            draft.undo = std::mem::take(&mut self.undo);
+            draft.redo = std::mem::take(&mut self.redo);
+            *self = draft;
+        }
+        Ok(value)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -459,7 +526,7 @@ impl EditSession {
         !self.redo.is_empty()
     }
 
-    /// Reverts the last tree or random group edit.
+    /// Reverts the last tree, skill or random group edit.
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.undo.pop() else {
             return false;
@@ -480,8 +547,89 @@ impl EditSession {
 
     // ---- skills and stats --------------------------------------------------
 
+    pub fn stage_string_insert(&mut self, insert: crate::commit::StringInsert) -> Result<(), String> {
+        insert.validate()?;
+        if self.string_inserts.iter().any(|s| s.code == insert.code) {
+            return Err(format!("Text code {} already staged.", insert.code));
+        }
+        self.checkpoint();
+        self.string_inserts.push(insert);
+        Ok(())
+    }
+
+    pub fn stage_summon(
+        &mut self,
+        context: &crate::summon_creation::SummonCreationContext,
+        spec: &crate::summon_creation::SummonSpec,
+    ) -> Result<(), String> {
+        let insert = context.prepare(spec, &self.build_commit_request())?;
+        self.stage_string_insert(crate::commit::StringInsert { code: insert.name_code, value: spec.name.clone() })?;
+        self.summon_inserts.push(insert);
+        Ok(())
+    }
+
+    pub fn stage_skill_insert(&mut self, insert: SkillInsert) -> Result<(), String> {
+        insert.validate()?;
+        let id = insert.skill_id;
+        if self.skill_display(id).is_some() || self.pending_skills.contains_key(&id) {
+            return Err(format!("Skill {id} already exists or is staged. Choose a different ID."));
+        }
+        let display = SkillDisplay {
+            skill_id: id,
+            skill_name: format!("Skill {id} (new)"),
+            icon_file_name: skill_icon(&insert.record),
+            tooltip_markup: None,
+        };
+        self.checkpoint();
+        self.pending_skill_inserts.insert(id, (insert, display));
+        Ok(())
+    }
+
+    pub fn pending_skill_record(&self, skill_id: i32) -> Option<SkillRecord> {
+        let (insert, _) = self.pending_skill_inserts.get(&skill_id)?;
+        let mut record = insert.record.clone();
+        record.skill_id = skill_id;
+        if let Some(id) = record.fields.iter_mut().find(|f| f.name.eq_ignore_ascii_case("id")) {
+            id.value = FieldValue::I32(skill_id);
+        }
+        Some(record)
+    }
+
+    pub(crate) fn name_pending_skill(&mut self, id: i32, name: &str, tooltip: &str) {
+        if let Some((_, display)) = self.pending_skill_inserts.get_mut(&id) {
+            display.skill_name = name.to_owned();
+            display.tooltip_markup = Some(tooltip.to_owned());
+        }
+    }
+
+    /// Preserve the original database template for any read-only columns.
+    pub fn pending_skill_template(&self, skill_id: i32) -> Option<SkillRecord> {
+        self.pending_skill_inserts.get(&skill_id).map(|(insert, _)| insert.record.clone())
+    }
+
+    pub fn overlay_template(&self, mut record: SkillRecord) -> SkillRecord {
+        if let Some(pending) = self.pending_skill(record.skill_id) {
+            pending.apply_to(&mut record);
+        }
+        record
+    }
+
+    pub fn pending_skill_displays(&self) -> impl Iterator<Item = &SkillDisplay> {
+        self.pending_skill_inserts.values().map(|(_, display)| display)
+    }
+
     /// Stages (or, when it carries no changes, unstages) a skill field update.
     pub fn stage_skill_update(&mut self, update: SkillUpdate) {
+        let pending = self.pending_skills.get(&update.skill_id);
+        if pending == Some(&update) || (pending.is_none() && update.changes.is_empty()) {
+            return;
+        }
+        self.checkpoint();
+        if let Some((insert, display)) = self.pending_skill_inserts.get_mut(&update.skill_id) {
+            update.apply_to(&mut insert.record);
+            display.icon_file_name = skill_icon(&insert.record);
+            return;
+        }
         if update.changes.is_empty() {
             self.pending_skills.remove(&update.skill_id);
         } else {
@@ -509,6 +657,14 @@ impl EditSession {
 
     /// Replaces the staged stat edits of one summon with the result of the stat editor.
     pub fn apply_scaling_edit(&mut self, result: ScalingEditResult) {
+        if self.pending_stats.get(&result.summon_id) == result.stat.as_ref()
+            && result.lookup_ids.iter().all(|id| {
+                self.pending_bonuses.get(id) == result.bonuses.iter().find(|edit| edit.upsert.bonus_id == *id)
+            })
+        {
+            return;
+        }
+        self.checkpoint();
         match result.stat {
             Some(edit) => self.pending_stats.insert(result.summon_id, edit),
             None => self.pending_stats.remove(&result.summon_id),
@@ -549,7 +705,10 @@ impl EditSession {
                 .collect();
             self.next_uid = next_uid;
         }
+        self.summon_inserts.clear();
+        self.string_inserts.clear();
         self.pending_groups.clear();
+        self.pending_skill_inserts.clear();
         self.pending_skills.clear();
         self.pending_stats.clear();
         self.pending_bonuses.clear();
@@ -566,7 +725,10 @@ impl EditSession {
     pub fn change_count(&self) -> usize {
         let request = self.build_commit_request();
         self.tree_changes().len()
+            + request.summon_inserts.len()
+            + request.string_inserts.len()
             + request.skills.iter().map(|s| s.changes.len()).sum::<usize>()
+            + request.skill_inserts.len()
             + request.stats.len()
             + request.level_bonuses.len()
             + request.random_groups.len()
@@ -619,7 +781,10 @@ impl EditSession {
     pub fn build_commit_request(&self) -> CommitRequest {
         let referenced_groups = self.referenced_group_ids();
         CommitRequest {
+            summon_inserts: self.summon_inserts.clone(),
+            string_inserts: self.string_inserts.clone(),
             trees: self.trees().filter(|t| t.is_changed()).map(tree_commit).collect(),
+            skill_inserts: self.pending_skill_inserts.values().map(|(insert, _)| insert.clone()).collect(),
             skills: self.pending_skills.values().cloned().collect(),
             stats: self.pending_stats.values().map(|e| e.commit.clone()).collect(),
             level_bonuses: self.pending_bonuses.values().map(|e| e.upsert.clone()).collect(),
@@ -666,6 +831,13 @@ impl EditSession {
             }
         }
         changes
+    }
+}
+
+fn skill_icon(record: &SkillRecord) -> Option<String> {
+    match &record.field("icon_file_name")?.value {
+        FieldValue::Text(name) if !name.trim().is_empty() => Some(name.clone()),
+        _ => None,
     }
 }
 
@@ -1076,4 +1248,24 @@ mod tests {
         assert!(!session.can_undo());
         assert!(first_uid(&session, T11) > old_uid);
     }
+}
+#[test]
+fn pending_skill_creation_can_be_undone_and_restored() {
+    let mut session = EditSession::new();
+    let insert = SkillInsert {
+        skill_id: 877000,
+        record: SkillRecord {
+            skill_id: 49006,
+            fields: vec![crate::value::SkillField {
+                name: "effect_type".into(),
+                kind: crate::value::FieldKind::I16,
+                value: FieldValue::I16(105),
+            }],
+        },
+    };
+    session.stage_skill_insert(insert.clone()).unwrap();
+    assert!(session.undo());
+    assert!(session.build_commit_request().is_empty());
+    assert!(session.redo());
+    assert_eq!(session.build_commit_request().skill_inserts, [insert]);
 }

@@ -1,0 +1,5 @@
+# Project-scoped stdio server. Cargo resolves the workspace and caches the binary.
+[mcp_servers.ysm]
+command = "cargo"
+args = ["run", "--quiet", "--locked", "-p", "ysm-agent", "--bin", "ysm", "--", "mcp"]
+startup_timeout_sec = 120

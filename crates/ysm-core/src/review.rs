@@ -37,8 +37,60 @@ pub fn build_review_rows(session: &EditSession, request: &CommitRequest) -> Vec<
         request.random_groups.iter().filter_map(|g| session.db_group(g.group_id).map(|db| (g.group_id, db))).collect();
 
     let mut rows = Vec::new();
+    for text in &request.string_inserts {
+        rows.push(ReviewRow {
+            kind: ReviewKind::Insert,
+            category: "Text",
+            target: format!("String #{}", text.code),
+            field: "Value".into(),
+            before: String::new(),
+            after: text.value.clone(),
+        });
+    }
+    for summon in &request.summon_inserts {
+        rows.push(ReviewRow {
+            kind: ReviewKind::Insert,
+            category: "Summon",
+            target: format!("{} · #{}", summon.spec.name, summon.spec.summon_id),
+            field: "Single-stage summon".into(),
+            before: String::new(),
+            after: format!(
+                "Template #{} · card #{} · stats #{} · trees {:?} · {}",
+                summon.source.summon_id,
+                summon.card_id,
+                summon.stat_id,
+                summon.tree_ids,
+                if summon.spec.copy_skills { "copy template skills" } else { "start with empty trees" }
+            ),
+        });
+        for skill in &summon.spec.skills {
+            rows.push(ReviewRow {
+                kind: ReviewKind::Insert,
+                category: "Skill tree",
+                target: format!("Summon #{} · slot {}", summon.spec.summon_id, skill.slot),
+                field: format!("Skill #{}", skill.skill_id),
+                before: String::new(),
+                after: format!(
+                    "Creature level {} · job level {} · skill ranks {}–{}",
+                    skill.level, skill.job_lv, skill.min_skill_lv, skill.max_skill_lv
+                ),
+            });
+        }
+    }
     for change in session.tree_changes() {
         tree_rows(&change, &mut rows);
+    }
+    for insert in &request.skill_inserts {
+        let effect =
+            insert.record.field("effect_type").map(|field| format!(" · effect {}", field.value)).unwrap_or_default();
+        rows.push(ReviewRow {
+            kind: ReviewKind::Insert,
+            category: "Skill",
+            target: format!("Skill {}", insert.skill_id),
+            field: "New skill".into(),
+            before: String::new(),
+            after: format!("Template #{}{effect}", insert.record.skill_id),
+        });
     }
     for update in session.pending_skills() {
         skill_rows(update, &mut rows);

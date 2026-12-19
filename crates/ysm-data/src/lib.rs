@@ -6,6 +6,7 @@
 //! mode and the tests.
 
 pub mod assets;
+pub mod assistant_usage;
 pub mod env_local;
 pub mod error;
 pub mod loader;
@@ -13,6 +14,7 @@ pub mod memory;
 pub mod mssql;
 pub mod repository;
 pub mod settings;
+pub mod skill_tooltips;
 
 pub use assets::AssetIndex;
 pub use error::{DataError, Result};

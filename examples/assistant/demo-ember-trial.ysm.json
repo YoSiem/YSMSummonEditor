@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "summon_id": 1013,
+  "stage": 3,
+  "slot": 1,
+  "title": "Ember Trial i przesunięcie VIT → STR",
+  "operations": [
+    {
+      "fields": {
+        "delay_cooltime": 19,
+        "delay_cooltime_per_skl": 0
+      },
+      "name": "Ember Trial",
+      "op": "create_skill",
+      "skill_id": 40025,
+      "template_id": 40005,
+      "tooltip": "<#FFD166><B>Ember Trial</B></#FFD166><BR>Explodes, damaging every enemy around the target.<BR><BR><#8ECAE6>Cooldown: 19s</#8ECAE6>"
+    },
+    {
+      "level": 30,
+      "max_skill_lv": 5,
+      "min_skill_lv": 1,
+      "op": "assign_skill",
+      "skill_id": 40025,
+      "slot": 1,
+      "stage": 3
+    },
+    {
+      "base": {
+        "str": 48,
+        "vit": 42
+      },
+      "op": "balance_stats",
+      "summon_id": 1013
+    }
+  ],
+  "assertions": [
+    {
+      "path": "/skills/40025/name",
+      "equals": "Ember Trial"
+    },
+    {
+      "path": "/skills/40025/fields/delay_cooltime",
+      "equals": 19
+    },
+    {
+      "path": "/skills/40025/fields/delay_cooltime_per_skl",
+      "equals": 0
+    },
+    {
+      "path": "/skills/40025/fields/state_id",
+      "equals": 3005
+    },
+    {
+      "path": "/rows/0",
+      "equals": {
+        "group_id": 0,
+        "job_lv": 1,
+        "level": 30,
+        "max_skill_lv": 5,
+        "min_skill_lv": 1,
+        "skill_id": 40025,
+        "slot": 1,
+        "stage": 3
+      }
+    },
+    {
+      "path": "/stats/1013/base",
+      "equals": {
+        "agi": 50,
+        "dex": 48,
+        "int": 52,
+        "luk": 56,
+        "men": 54,
+        "str": 48,
+        "vit": 42
+      }
+    },
+    {
+      "path": "/stats/1013/total",
+      "equals": 350
+    }
+  ]
+}

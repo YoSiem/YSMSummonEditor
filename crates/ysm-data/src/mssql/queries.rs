@@ -1,6 +1,6 @@
 //! Read queries shared by the SQL Server and MariaDB repositories.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rust_decimal::Decimal;
 use ysm_core::evolution::growth_depth;
@@ -9,11 +9,15 @@ use ysm_core::model::{
     SkillUsage, StatBlock, StatScalingSnapshot, StatUsage, SummonListFilter, SummonListItem, TreeUsage,
 };
 use ysm_core::random_group::RandomSkillGroup;
-use ysm_core::value::{SkillField, SkillRecord};
+use ysm_core::skill_tooltip::{
+    FORMULA_OFFSET, TOOLTIP_STRING_IDS, TooltipResourceKind, formula_string_ids, state_tooltip_reference_id,
+};
+use ysm_core::value::{FieldKind, SkillField, SkillRecord};
 
-use super::cells::{Cells, cell_field};
+use super::cells::{Cells, cell_field, cell_string};
 use super::read::{ReadClient, ReadRow};
 use crate::Result;
+use crate::skill_tooltips::{SkillTooltipData, SkillTooltipQuery};
 
 const SUMMON_PROJECTION: &str = "
     SELECT
@@ -86,6 +90,47 @@ pub(super) async fn summons_by_card_id(client: &mut ReadClient, card_id: i32) ->
     let sql = format!("{SUMMON_PROJECTION} WHERE s.[card_id] = @P1 ORDER BY s.[id] ASC;");
     let rows = client.query(sql, &[&card_id]).await?;
     Ok(rows.into_iter().map(summon).collect())
+}
+
+pub(super) async fn summon_profiles(
+    client: &mut ReadClient,
+    id: Option<i32>,
+) -> Result<Vec<crate::repository::SummonProfile>> {
+    let schema = template_columns(client, "SummonResource").await?;
+    let fields = ["rate", "type", "magic_type", "weapon_type", "attack_range"]
+        .map(|col| {
+            if schema.iter().any(|name| name.eq_ignore_ascii_case(col)) { format!("s.[{col}]") } else { "NULL".into() }
+        })
+        .join(", ");
+    let stats = ysm_core::model::Stat::ALL.map(|s| format!("st.[{}]", s.column())).join(", ");
+    let filter = id.map(|id| format!(" AND s.[id] = {id}")).unwrap_or_default();
+    let sql = format!(
+        "SELECT s.[id], COALESCE(n.[value], CONCAT('Summon ',s.[id])), s.[card_id], s.[form], f.[value],
+        {fields}, {stats} FROM SummonResource s LEFT JOIN StringResource n ON n.[code] = s.[name_id]
+        LEFT JOIN StringResource f ON f.[code] = s.[text_feature_id] LEFT JOIN StatResource st ON st.[id] = s.[stat_id]
+        WHERE s.[is_riding_only] = 0{filter} ORDER BY s.[id]"
+    );
+    Ok(client
+        .simple_query(sql)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let mut c = Cells::new(row.values.into_iter());
+            crate::repository::SummonProfile {
+                id: c.i32(),
+                name: c.string(),
+                card_id: c.i32(),
+                form: c.i32(),
+                feature: c.opt_string(),
+                rate: c.opt_i32(),
+                creature_type: c.opt_i32(),
+                element: c.opt_i32(),
+                weapon_type: c.opt_i32(),
+                attack_range: c.opt_decimal(),
+                base: std::array::from_fn(|_| c.i32()),
+            }
+        })
+        .collect())
 }
 
 pub(super) async fn search_summons(client: &mut ReadClient, filter: &SummonListFilter) -> Result<Vec<SummonListItem>> {
@@ -305,6 +350,10 @@ pub(super) async fn skill_record(client: &mut ReadClient, skill_id: i32) -> Resu
     let Some(row) = client.query(SQL, &[&skill_id]).await?.into_iter().next() else {
         return Ok(None);
     };
+    Ok(Some(resource_record(row, skill_id)))
+}
+
+fn resource_record(row: ReadRow, id: i32) -> SkillRecord {
     let fields = row
         .names
         .into_iter()
@@ -314,7 +363,184 @@ pub(super) async fn skill_record(client: &mut ReadClient, skill_id: i32) -> Resu
             SkillField { name, kind, value }
         })
         .collect();
-    Ok(Some(SkillRecord { skill_id, fields }))
+    SkillRecord { skill_id: id, fields }
+}
+
+pub(super) async fn tooltip_strings(client: &mut ReadClient, mut ids: Vec<i32>) -> Result<HashMap<i32, String>> {
+    ids.retain(|id| *id > 0);
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!("SELECT [code], [value] FROM [StringResource] WHERE [code] IN ({})", in_list(&ids));
+    let rows = client.simple_query(sql).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let mut cells = Cells::new(row.values.into_iter());
+            let id = cells.i32();
+            cells.opt_string().map(|text| (id, text))
+        })
+        .collect())
+}
+
+async fn state_row(client: &mut ReadClient, id: i32) -> Result<Option<SkillRecord>> {
+    let rows = client.query("SELECT TOP 1 * FROM [StateResource] WHERE [state_id] = @P1", &[&id]).await?;
+    Ok(rows.into_iter().next().map(|row| resource_record(row, id)))
+}
+
+async fn find_name_id(client: &mut ReadClient, kind: TooltipResourceKind, id: i32) -> Result<Option<i32>> {
+    let sql = match kind {
+        TooltipResourceKind::Item => "SELECT TOP 1 [name_id] FROM [ItemResource] WHERE [id] = @P1",
+        TooltipResourceKind::Skill => "SELECT TOP 1 [text_id] FROM [SkillResource] WHERE [id] = @P1",
+        TooltipResourceKind::State => "SELECT TOP 1 [text_id] FROM [StateResource] WHERE [state_id] = @P1",
+    };
+    let rows = client.query(sql, &[&id]).await?;
+    Ok(rows.into_iter().next().map(|row| Cells::new(row.values.into_iter()).i32()).filter(|id| *id > 0))
+}
+
+pub(super) async fn skill_tooltip_data(client: &mut ReadClient, query: &SkillTooltipQuery) -> Result<SkillTooltipData> {
+    let mut data = SkillTooltipData::default();
+    let mut string_ids = TOOLTIP_STRING_IDS.to_vec();
+    string_ids.extend([query.template_id, query.name_id]);
+    string_ids.extend(query.extra_strings.iter().copied());
+    if query.enchant_skill_id > 0 {
+        data.enchant_skill = skill_record(client, query.enchant_skill_id).await?;
+    }
+    let effect_ids = std::iter::once(query.effect_type).chain(data.enchant_skill.as_ref().map(|record| {
+        record.field("effect_type").and_then(|field| field.value.to_string().parse().ok()).unwrap_or_default()
+    }));
+    let formulas: Vec<_> =
+        effect_ids.filter(|effect| *effect >= 0).filter_map(|effect| FORMULA_OFFSET.checked_add(effect)).collect();
+    string_ids.extend(formulas.iter().copied());
+
+    let mut references = query.formula_resources.clone();
+    if query.item_id > 0 && !references.contains(&(TooltipResourceKind::Item, query.item_id)) {
+        references.push((TooltipResourceKind::Item, query.item_id));
+    }
+    for (kind, id) in references {
+        if let Some(name_id) = find_name_id(client, kind, id).await? {
+            data.formula_name_ids.insert((kind, id), name_id);
+            string_ids.push(name_id);
+        }
+    }
+
+    let mut pending_states = query.states.clone();
+    let mut seen = HashSet::new();
+    let mut states = Vec::new();
+    while let Some(id) = pending_states.pop() {
+        if id > 0
+            && seen.insert(id)
+            && let Some(record) = state_row(client, id).await?
+        {
+            pending_states.extend(state_tooltip_reference_id(&record));
+            let name_id = record.field("text_id").and_then(|field| field.value.to_string().parse().ok()).unwrap_or(0);
+            let tip_id = record.field("tooltip_id").and_then(|field| field.value.to_string().parse().ok()).unwrap_or(0);
+            string_ids.extend([name_id, tip_id]);
+            states.push((id, name_id, record));
+        }
+    }
+
+    data.strings = tooltip_strings(client, string_ids).await?;
+    let formula_labels = formulas
+        .iter()
+        .filter_map(|id| data.strings.get(id))
+        .flat_map(|formula| formula_string_ids(formula))
+        .filter(|id| !data.strings.contains_key(id))
+        .collect();
+    data.strings.extend(tooltip_strings(client, formula_labels).await?);
+    for (id, name_id, record) in states {
+        let name = data.strings.get(&name_id).cloned().unwrap_or_else(|| format!("State {id}"));
+        data.states.insert(id, (name, record));
+    }
+    data.item_name = data
+        .formula_name_ids
+        .get(&(TooltipResourceKind::Item, query.item_id))
+        .and_then(|id| data.strings.get(id))
+        .cloned();
+    if query.include_state_index {
+        let rows = client
+            .simple_query(
+                "SELECT s.[state_id], sr.[value] FROM [StateResource] s
+             LEFT JOIN [StringResource] sr ON sr.[code] = s.[text_id] ORDER BY s.[state_id]",
+            )
+            .await?;
+        data.state_names = rows
+            .into_iter()
+            .map(|row| {
+                let mut cells = Cells::new(row.values.into_iter());
+                let id = cells.i32();
+                let name = cells.opt_string().unwrap_or_else(|| format!("State {id}"));
+                (id, name)
+            })
+            .collect();
+    }
+    Ok(data)
+}
+
+pub(super) async fn skill_template(client: &mut ReadClient, skill_id: i32) -> Result<Option<SkillRecord>> {
+    editable_skill(client, skill_id, true).await
+}
+
+pub(super) async fn editable_skill(
+    client: &mut ReadClient,
+    skill_id: i32,
+    for_insert: bool,
+) -> Result<Option<SkillRecord>> {
+    let Some(mut record) = skill_record(client, skill_id).await? else {
+        return Ok(None);
+    };
+    let metadata: HashMap<_, _> = if client.is_mariadb() {
+        client
+            .simple_query("SHOW COLUMNS FROM SkillResource;")
+            .await?
+            .iter()
+            .filter_map(|row| {
+                let name = cell_string(row.values.first()?)?.to_ascii_lowercase();
+                let column_type = cell_string(row.values.get(1)?)?;
+                let extra = cell_string(row.values.get(5)?)?.to_ascii_uppercase();
+                let generated = extra.contains(" GENERATED") || extra.contains("AUTO_INCREMENT");
+                let decimal = column_type.strip_prefix("decimal(").and_then(|suffix| {
+                    let (size, _) = suffix.split_once(')')?;
+                    let (precision, scale) = size.split_once(',')?;
+                    Some(FieldKind::FixedDecimal { precision: precision.parse().ok()?, scale: scale.parse().ok()? })
+                });
+                Some((name, (generated, decimal)))
+            })
+            .collect()
+    } else {
+        client
+            .simple_query(
+                "SELECT [name], [precision], [scale], CASE WHEN is_computed = 1 OR is_identity = 1
+                 OR generated_always_type <> 0 OR system_type_id = 189 THEN 1 ELSE 0 END
+                 FROM sys.columns WHERE object_id = OBJECT_ID(N'SkillResource');",
+            )
+            .await?
+            .into_iter()
+            .map(|row| {
+                let mut cells = Cells::new(row.values.into_iter());
+                let name = cells.string().to_ascii_lowercase();
+                let precision = cells.i32() as u8;
+                let scale = cells.i32() as u8;
+                (name, (cells.bool(), Some(FieldKind::FixedDecimal { precision, scale })))
+            })
+            .collect()
+    };
+    record.fields.retain_mut(|field| {
+        let Some(&(generated, decimal)) = metadata.get(&field.name.to_ascii_lowercase()) else { return true };
+        if generated && !field.name.eq_ignore_ascii_case("id") {
+            field.kind = FieldKind::Unsupported;
+            return !for_insert;
+        }
+        if let Some(kind) = decimal
+            && field.kind == FieldKind::Decimal
+        {
+            field.kind = kind;
+        }
+        true
+    });
+    Ok(Some(record))
 }
 
 fn skill_display_row(row: ReadRow) -> SkillDisplay {
@@ -348,7 +574,12 @@ pub(super) async fn skill_display(client: &mut ReadClient, skill_ids: &[i32]) ->
     Ok(rows.into_iter().map(skill_display_row).map(|d| (d.skill_id, d)).collect())
 }
 
-pub(super) async fn search_skills(client: &mut ReadClient, text: &str, limit: usize) -> Result<Vec<SkillDisplay>> {
+pub(super) async fn search_skills(
+    client: &mut ReadClient,
+    text: &str,
+    effect_type: Option<i32>,
+    limit: usize,
+) -> Result<Vec<SkillDisplay>> {
     // @P1 Limit, @P2 SearchText, @P3 ExactSkillId, @P4 SearchLike
     const SQL: &str = "
         SELECT TOP (@P1)
@@ -360,10 +591,10 @@ pub(super) async fn search_skills(client: &mut ReadClient, text: &str, limit: us
         LEFT JOIN [StringResource] name_sr ON s.[text_id] = name_sr.[code]
         LEFT JOIN [StringResource] tip_sr ON s.[tooltip_id] = tip_sr.[code]
         WHERE
-            @P2 = ''
+            (@P5 IS NULL OR s.[effect_type] = @P5) AND (@P2 = ''
             OR (@P3 IS NOT NULL AND s.[id] = @P3)
             OR CAST(s.[id] AS nvarchar(32)) LIKE @P4
-            OR COALESCE(name_sr.[value], '') LIKE @P4
+            OR COALESCE(name_sr.[value], '') LIKE @P4)
         ORDER BY
             CASE WHEN @P3 IS NOT NULL AND s.[id] = @P3 THEN 0 ELSE 1 END,
             s.[id] ASC;";
@@ -372,7 +603,7 @@ pub(super) async fn search_skills(client: &mut ReadClient, text: &str, limit: us
     let exact_id: Option<i32> = search.parse().ok();
     let like = format!("%{search}%");
     let limit = limit.clamp(1, crate::repository::SKILL_SEARCH_LIMIT) as i32;
-    let rows = client.query(SQL, &[&limit, &search, &exact_id, &like.as_str()]).await?;
+    let rows = client.query(SQL, &[&limit, &search, &exact_id, &like.as_str(), &effect_type]).await?;
     Ok(rows.into_iter().map(skill_display_row).collect())
 }
 
@@ -417,6 +648,21 @@ pub(super) async fn random_groups(
             (group_id, group)
         })
         .collect())
+}
+
+pub(super) async fn next_assistant_ids(client: &mut ReadClient) -> Result<(i32, i32)> {
+    let sql = "SELECT (SELECT COALESCE(MAX([id]),0) FROM [SkillResource]), (SELECT COALESCE(MAX([code]),0) FROM [StringResource]);";
+    let row = client
+        .simple_query(sql)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| crate::DataError::Invalid("No ID ranges available".into()))?;
+    let mut cells = Cells::new(row.values.into_iter());
+    let next = |id: i32| {
+        id.max(0).checked_add(1).ok_or_else(|| crate::DataError::Invalid("Resource ID range exhausted".into()))
+    };
+    Ok((next(cells.i32())?, next(cells.i32())?))
 }
 
 pub(super) async fn next_random_group_id(client: &mut ReadClient) -> Result<i32> {
@@ -582,6 +828,73 @@ pub(super) async fn random_group_usage(client: &mut ReadClient, group_ids: &[i32
             }
         })
         .collect())
+}
+
+pub(super) async fn summon_creation_context(
+    client: &mut ReadClient,
+    template_id: i32,
+) -> Result<ysm_core::summon_creation::SummonCreationContext> {
+    use ysm_core::summon_creation::{SummonColumns, SummonCreationContext};
+    let template = summon_by_id(client, template_id)
+        .await?
+        .ok_or_else(|| crate::DataError::NotFound(format!("Summon template {template_id}")))?;
+    let mut tree_max = String::from("SELECT MAX(skill_tree_id) AS n FROM SkillTreeResource");
+    for slot in 1..=5 {
+        tree_max.push_str(&format!(" UNION ALL SELECT MAX(skill_tree{slot}_id) FROM SummonResource"));
+    }
+    let sql=format!("SELECT
+      (SELECT MAX(n) FROM (SELECT MAX(id) AS n FROM SummonResource UNION ALL SELECT MAX(id) FROM CreatureLevelBonus UNION ALL SELECT MAX(evolve_target) FROM SummonResource) ids),
+      (SELECT MAX(n) FROM (SELECT MAX(id) AS n FROM ItemResource UNION ALL SELECT MAX(card_id) FROM SummonResource) cards),
+      (SELECT MAX(n) FROM (SELECT MAX(id) AS n FROM StatResource UNION ALL SELECT MAX(stat_id) FROM SummonResource) stats),
+      (SELECT MAX(n) FROM ({tree_max}) trees), (SELECT MAX(code) FROM StringResource)");
+    let row = client
+        .simple_query(sql)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| crate::DataError::Invalid("Summon ID ranges unavailable.".into()))?;
+    let mut cells = Cells::new(row.values.into_iter());
+    let mut next = || {
+        cells
+            .i32()
+            .max(0)
+            .checked_add(1)
+            .ok_or_else(|| crate::DataError::Invalid("Resource ID range exhausted.".into()))
+    };
+    Ok(SummonCreationContext {
+        next_summon_id: next()?,
+        next_card_id: next()?,
+        next_stat_id: next()?,
+        next_tree_id: next()?,
+        next_string_code: next()?,
+        columns: SummonColumns {
+            summon: template_columns(client, "SummonResource").await?,
+            card: if template.card_id > 0 { template_columns(client, "ItemResource").await? } else { Vec::new() },
+            tree: template_columns(client, "SkillTreeResource").await?,
+        },
+        template,
+    })
+}
+
+// Only fixed application table names reach this query. Generated values are supplied by the database.
+async fn template_columns(client: &mut ReadClient, table: &'static str) -> Result<Vec<String>> {
+    if client.is_mariadb() {
+        let rows = client.simple_query(format!("SHOW COLUMNS FROM {table}")).await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let extra = cell_string(row.values.get(5)?)?.to_ascii_uppercase();
+                (!extra.contains(" GENERATED") && !extra.contains("AUTO_INCREMENT"))
+                    .then(|| cell_string(row.values.first()?))
+                    .flatten()
+            })
+            .collect())
+    } else {
+        let sql = format!(
+            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(N'{table}') AND is_computed = 0 AND is_identity = 0 AND generated_always_type = 0 AND system_type_id <> 189 ORDER BY column_id"
+        );
+        Ok(client.simple_query(sql).await?.iter().filter_map(|row| cell_string(row.values.first()?)).collect())
+    }
 }
 
 #[cfg(test)]

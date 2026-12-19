@@ -11,14 +11,29 @@ use crate::action::{Action, PickerPurpose};
 use crate::dialogs::message::{ButtonStyle, MessageKind};
 use crate::dialogs::random_group::RandomGroupDialog;
 use crate::dialogs::settings::SettingsDialog;
+use crate::dialogs::skill_edit::SkillEditDialog;
 use crate::dialogs::skill_picker::SkillPickerDialog;
 use crate::dialogs::{Dialog, MessageDialog};
 use crate::icons;
-use crate::worker::Command;
+use crate::worker::{Command, SkillHoverRequest};
 
 impl EditorApp {
     pub(super) fn handle_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
+            Action::OpenAssistant => self.assistant.open = true,
+            Action::ResumeAssistant => self.assistant.resume(&self.state, self.chain_generation, &self.worker),
+            Action::ImportAssistant(path) => {
+                self.open_draft(path);
+            }
+            Action::ExportAssistant(path) => self.assistant.export_draft(&self.state, self.chain_generation, path),
+            Action::AskAssistant => self.assistant.send(&self.state, self.chain_generation, &self.worker),
+            Action::PrepareAssistant => self.assistant.prepare(&self.state, self.chain_generation, &self.worker),
+            Action::ApplyAssistant => {
+                if self.assistant.apply(&mut self.state, self.chain_generation) {
+                    self.state.hover_tooltips.clear();
+                    self.rebuild_assets();
+                }
+            }
             Action::Command(command) => self.worker.send(command),
             Action::Toast(kind, text) => self.toasts.push(kind, text),
             Action::CopyText(text) => ctx.copy_text(text),
@@ -74,11 +89,13 @@ impl EditorApp {
             Action::Save => self.start_save(SaveOrigin::Toolbar),
             Action::Undo => {
                 if self.state.session.undo() {
+                    self.state.hover_tooltips.clear();
                     self.set_status("Undone.");
                 }
             }
             Action::Redo => {
                 if self.state.session.redo() {
+                    self.state.hover_tooltips.clear();
                     self.set_status("Redone.");
                 }
             }
@@ -94,6 +111,7 @@ impl EditorApp {
                 self.push_dialog(Dialog::message(dialog));
             }
             Action::DiscardAll => {
+                self.state.hover_tooltips.clear();
                 self.state.session.discard_all();
                 self.set_status("Staged changes discarded.");
             }
@@ -112,6 +130,9 @@ impl EditorApp {
                 }
             }
             Action::Reconnect => {
+                if !matches!(self.save, super::save_flow::SaveFlow::Idle) {
+                    return;
+                }
                 self.set_status("Reconnecting…");
                 self.connect();
             }
@@ -161,6 +182,8 @@ impl EditorApp {
                             self.set_status(format!("Skill changed to {name} ({skill_id})."));
                         }
                     }
+                    PickerPurpose::BrowseSkills => self.handle_action(ctx, Action::EditSkill(skill_id)),
+                    PickerPurpose::SkillTemplate => self.handle_action(ctx, Action::OpenNewSkill(skill_id)),
                 }
             }
             Action::DuplicateRow(tree, uid) => {
@@ -220,11 +243,63 @@ impl EditorApp {
 
             // ---- skills, groups, stats ----
             Action::EditSkill(skill_id) => {
+                let session = &self.state.session;
+                if let Some(record) = session.pending_skill_record(skill_id) {
+                    let dialog = SkillEditDialog::new(record, None, session.skill_name(skill_id));
+                    self.push_dialog(Dialog::SkillEdit(Box::new(dialog)));
+                    return;
+                }
                 self.worker.send(Command::LoadSkillRecord { skill_id });
                 self.set_status(format!("Loading skill {skill_id}…"));
             }
+            Action::OpenNewSkill(skill_id) => {
+                let session = &self.state.session;
+                if let Some(template) = session.pending_skill_template(skill_id) {
+                    let dialog = SkillEditDialog::new_skill(template, session.skill_name(skill_id));
+                    self.push_dialog(Dialog::SkillEdit(Box::new(dialog)));
+                    return;
+                }
+                self.worker.send(Command::LoadSkillTemplate { skill_id, draft: None });
+                self.set_status(format!("Loading skill template {skill_id}…"));
+            }
+            Action::OpenNewSkillDraft(mut record, name) => {
+                let skill_id = record.skill_id;
+                if let Some(template) = self.state.session.pending_skill_template(skill_id) {
+                    record.skill_id = template.skill_id;
+                    let dialog = SkillEditDialog::new_skill(record, name);
+                    self.push_dialog(Dialog::SkillEdit(Box::new(dialog)));
+                } else {
+                    let draft = Some(Box::new((record, name)));
+                    self.worker.send(Command::LoadSkillTemplate { skill_id, draft });
+                    self.set_status(format!("Loading skill template {skill_id}…"));
+                }
+            }
+            Action::RequestSkillHover(key, display) => {
+                if let Some(generation) = self.state.hover_tooltips.begin(key) {
+                    let session = &self.state.session;
+                    self.worker.send(Command::LoadSkillHover(Box::new(SkillHoverRequest {
+                        key,
+                        generation,
+                        display,
+                        draft: session.pending_skill_record(key.skill_id),
+                        update: session.pending_skill(key.skill_id).cloned(),
+                    })));
+                }
+            }
+            Action::StageSkillInsert(insert) => {
+                let skill_id = insert.skill_id;
+                match self.state.session.stage_skill_insert(insert) {
+                    Ok(()) => self.set_status(format!("New skill {skill_id} staged for save.")),
+                    Err(error) => self.push_dialog(Dialog::message(MessageDialog::error(
+                        "New skill",
+                        "Could not stage the new skill.",
+                        error,
+                    ))),
+                }
+            }
             Action::StageSkillUpdate(update) => {
                 let (skill_id, count) = (update.skill_id, update.changes.len());
+                self.state.hover_tooltips.invalidate_skill(skill_id);
                 self.state.session.stage_skill_update(update);
                 self.set_status(if count == 0 {
                     format!("Skill {skill_id} has no staged changes.")
@@ -285,17 +360,8 @@ impl EditorApp {
             }
 
             // ---- settings ----
-            Action::ApplySettings(settings) => {
-                let save_to_sql_mode = self.state.settings.save_to_sql_mode;
-                self.state.settings = *settings;
-                self.state.settings.save_to_sql_mode = save_to_sql_mode;
-                self.save_settings();
-                self.set_status("Settings saved.");
-                if !self.state.demo {
-                    self.connect();
-                }
-                self.rebuild_assets();
-            }
+            Action::ApplySettings(settings) => self.apply_settings(settings, false),
+            Action::DiscardAndSwitchDatabase(settings) => self.apply_settings(settings, true),
 
             // ---- save flow ----
             Action::SaveAnswer(answer) => self.on_save_answer(answer),
@@ -324,6 +390,62 @@ impl EditorApp {
         }
     }
 
+    fn apply_settings(&mut self, mut settings: Box<ysm_data::AppSettings>, discard_confirmed: bool) {
+        let old = &self.state.settings.database;
+        let new = &settings.database;
+        let reconnect = !self.state.demo && old != new;
+        let switch = reconnect
+            && (old.engine != new.engine
+                || old.server != new.server
+                || old.effective_port() != new.effective_port()
+                || old.database != new.database
+                || old.user_id != new.user_id);
+        if reconnect && !matches!(self.save, super::save_flow::SaveFlow::Idle) {
+            self.set_status("Finish or cancel the current save before changing the connection.");
+            return;
+        }
+        if switch && self.state.session.has_changes() && !discard_confirmed {
+            let dialog = MessageDialog::new(
+                MessageKind::Warning,
+                "Switch database?",
+                format!(
+                    "Switching away from {} will discard {} staged change(s). Keep editing to save them first.",
+                    old.display_target(),
+                    self.state.session.change_count()
+                ),
+            )
+            .button(icons::CLOSE, "Keep editing", ButtonStyle::Plain, None)
+            .button(
+                icons::DISCARD,
+                "Discard and switch",
+                ButtonStyle::Danger,
+                Some(Action::DiscardAndSwitchDatabase(settings)),
+            );
+            self.push_dialog(Dialog::message(dialog));
+            return;
+        }
+        if switch {
+            self.state.session.clear();
+            self.current_summon = None;
+            self.state.selected_summon = None;
+            self.state.selected_row = None;
+            self.state.selected_effective = None;
+            self.state.chain_loading = false;
+            self.state.summons.clear();
+            self.state.server_description.clear();
+            self.dialogs.clear();
+            self.save_countdown = None;
+        }
+        settings.save_to_sql_mode = self.state.settings.save_to_sql_mode;
+        self.state.settings = *settings;
+        self.save_settings();
+        self.set_status("Settings saved.");
+        if reconnect {
+            self.connect();
+        }
+        self.rebuild_assets();
+    }
+
     fn ask_delete_row(&mut self, tree: TreeRef, uid: u64) {
         let session = &self.state.session;
         let Some(row) = session.tree(tree).and_then(|t| t.row(uid)) else {
@@ -348,5 +470,68 @@ impl EditorApp {
         .button(icons::DELETE, "Delete", ButtonStyle::Danger, Some(Action::DeleteRow(tree, uid)))
         .button(icons::CLOSE, "Cancel", ButtonStyle::Plain, None);
         self.push_dialog(Dialog::message(dialog));
+    }
+}
+
+#[cfg(test)]
+mod database_switch_tests {
+    use super::super::*;
+    use ysm_data::{DbSettings, InMemoryRepository, SummonRepository, loader};
+
+    #[test]
+    fn database_switch_waits_for_discard_then_drops_the_previous_chain_and_selection() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let settings = AppSettings {
+            database: DbSettings {
+                server: "host".into(),
+                database: "A".into(),
+                user_id: "editor".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut state = AppState::new(settings.clone(), false);
+        let mut repo = InMemoryRepository::demo();
+        let summon = repo.summon_by_id(1013).unwrap().unwrap();
+        state.session.load(loader::load_chain(&mut repo, &summon).unwrap());
+        state.selected_summon = Some(summon.summon_id);
+        state.active_stage = 3;
+        state.selected_row = state.session.add_row(state.active_tree_ref(), 42);
+        state.summons.push(summon.clone());
+        let staged = state.session.build_commit_request();
+        assert!(!staged.is_empty());
+        let (worker, commands) = WorkerHandle::without_thread();
+        let mut app = EditorApp::with_state(&ctx, state, store, Toasts::default(), worker);
+        app.current_summon = Some(summon);
+
+        // A password update reconnects to A without discarding the edits needed for a save.
+        let mut renewed = settings;
+        renewed.database.password = "fixture".into();
+        app.handle_action(&ctx, Action::ApplySettings(Box::new(renewed.clone())));
+        assert!(matches!(commands.try_recv(), Ok(Command::Connect(db)) if db == renewed.database));
+        assert_eq!(app.state.session.build_commit_request(), staged);
+        let _ = commands.try_iter().count();
+
+        let mut next = renewed;
+        next.database.database = "B".into();
+        let generation = app.chain_generation;
+        app.handle_action(&ctx, Action::ApplySettings(Box::new(next.clone())));
+        assert_eq!(app.state.settings.database.database, "A");
+        assert_eq!(app.state.session.build_commit_request(), staged);
+        assert_eq!(app.chain_generation, generation);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.dialogs.len(), 1);
+
+        app.handle_action(&ctx, Action::DiscardAndSwitchDatabase(Box::new(next)));
+        assert!(matches!(commands.try_recv(), Ok(Command::Connect(db)) if db.database == "B"));
+        assert!(!app.state.session.is_loaded());
+        assert!(
+            app.current_summon.is_none() && app.state.selected_summon.is_none() && app.state.selected_row.is_none()
+        );
+        assert!(app.state.summons.is_empty());
+        assert!(app.chain_generation > generation);
+        assert!(app.dialogs.is_empty());
     }
 }

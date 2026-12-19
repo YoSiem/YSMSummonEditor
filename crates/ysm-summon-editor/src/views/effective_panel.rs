@@ -13,6 +13,7 @@ use crate::icons;
 use crate::theme::{self, color, space};
 use crate::widgets::int_cell::int_cell;
 use crate::widgets::{self, ColumnAlign, RowBand, game_tooltip, header_cell, icon_text, value_color};
+use crate::worker::SkillHoverKey;
 
 const DISCLOSURE_WIDTH: f32 = theme::GLYPH_SIZE + space::SM;
 const CANDIDATE_ICON_SIZE: f32 = theme::CONTROL_HEIGHT - space::SM;
@@ -21,7 +22,7 @@ const CANDIDATE_ICON_SIZE: f32 = theme::CONTROL_HEIGHT - space::SM;
 enum GridRow<'a> {
     Effective(&'a EffectiveRow),
     Group(i32),
-    Candidate(i32),
+    Candidate(SkillHoverKey),
     Status(GroupState),
 }
 
@@ -157,7 +158,15 @@ fn grid(ui: &mut Ui, view: &mut ViewContext<'_>, stage: u8, rows: &[EffectiveRow
                     }
                     match session.overlay_group(group.group_id).map(|group| group.skill_ids()) {
                         Some(ids) if !ids.is_empty() => {
-                            grid_rows.extend(ids.iter().copied().map(GridRow::Candidate));
+                            let (min, max) = session
+                                .tree(group.tree)
+                                .and_then(|tree| tree.row(group.uid))
+                                .map_or((row.min_skill_lv, row.max_skill_lv), |row| {
+                                    (row.entry.min_skill_lv, row.entry.max_skill_lv)
+                                });
+                            grid_rows.extend(
+                                ids.iter().map(|&id| GridRow::Candidate(SkillHoverKey::for_tree(id, min, max))),
+                            );
                         }
                         _ => grid_rows.push(GridRow::Status(session.group_state(group.group_id))),
                     }
@@ -194,6 +203,7 @@ fn grid_row(
 ) -> bool {
     let session = &view.state.session;
     let key = (row.skill_id, row.lv);
+    let hover_key = SkillHoverKey::for_tree(row.skill_id, row.min_skill_lv, row.max_skill_lv);
     let selected = view.state.selected_effective == Some(key);
     let dirty_fill = (row.is_dirty && !selected).then_some(color::ROW_DIRTY);
     let display = session.skill_display(row.skill_id);
@@ -250,7 +260,9 @@ fn grid_row(
             toggled = button.clicked();
         }
         let icon = view.textures.icon(display.and_then(|d| d.icon_file_name.as_deref()));
-        widgets::game_icon(ui, icon, theme::ICON_SIZE).on_hover_ui(|ui| game_tooltip::skill(ui, row.skill_id, display));
+        widgets::game_icon(ui, icon, theme::ICON_SIZE).on_hover_ui(|ui| {
+            game_tooltip::skill(ui, hover_key, display, &view.state.hover_tooltips, view.textures, view.actions);
+        });
     });
 
     table_row.col(|ui| number(ui, row.skill_id));
@@ -297,8 +309,9 @@ fn grid_row(
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let name = session.skill_name(row.skill_id);
                 let name = RichText::new(game_tooltip::plain_skill_name(&name)).color(tint);
-                ui.add(egui::Label::new(name).truncate().selectable(false))
-                    .on_hover_ui(|ui| game_tooltip::skill(ui, row.skill_id, display));
+                ui.add(egui::Label::new(name).truncate().selectable(false)).on_hover_ui(|ui| {
+                    game_tooltip::skill(ui, hover_key, display, &view.state.hover_tooltips, view.textures, view.actions)
+                });
             });
         });
     });
@@ -356,7 +369,7 @@ fn preview_row(
 ) {
     let session = &view.state.session;
     let candidate = match row {
-        GridRow::Candidate(id) => Some((id, session.skill_display(id))),
+        GridRow::Candidate(key) => Some((key, session.skill_display(key.skill_id))),
         _ => None,
     };
     table_row.col(|ui| {
@@ -369,15 +382,17 @@ fn preview_row(
         let painter = ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(band.clip);
         painter.vline(x, (rect.top() - space::XS)..=bottom, stroke);
         painter.hline(x..=x + space::MD, y, stroke);
-        if let Some((id, display)) = candidate {
+        if let Some((key, display)) = candidate {
             ui.add_space(DISCLOSURE_WIDTH + space::MD);
             let icon = view.textures.icon(display.and_then(|d| d.icon_file_name.as_deref()));
-            widgets::game_icon(ui, icon, CANDIDATE_ICON_SIZE).on_hover_ui(|ui| game_tooltip::skill(ui, id, display));
+            widgets::game_icon(ui, icon, CANDIDATE_ICON_SIZE).on_hover_ui(|ui| {
+                game_tooltip::skill(ui, key, display, &view.state.hover_tooltips, view.textures, view.actions);
+            });
         }
     });
     table_row.col(|ui| {
-        if let Some((id, _)) = candidate {
-            ui.centered_and_justified(|ui| ui.label(widgets::caption(id.to_string())));
+        if let Some((key, _)) = candidate {
+            ui.centered_and_justified(|ui| ui.label(widgets::caption(key.skill_id.to_string())));
         }
     });
     table_row.col(|ui| {
@@ -391,14 +406,16 @@ fn preview_row(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         preview.set_clip_rect(span.intersect(band.clip));
-        if let Some((id, display)) = candidate {
-            let name = session.skill_name(id);
+        if let Some((key, display)) = candidate {
+            let name = session.skill_name(key.skill_id);
             let tint = if display.is_some() { color::TEXT } else { color::WARNING };
             let name = RichText::new(game_tooltip::plain_skill_name(&name)).color(tint);
             let label = egui::Label::new(name).truncate().selectable(false).sense(Sense::click());
-            let response = preview.add(label).on_hover_ui(|ui| game_tooltip::skill(ui, id, display));
+            let response = preview.add(label).on_hover_ui(|ui| {
+                game_tooltip::skill(ui, key, display, &view.state.hover_tooltips, view.textures, view.actions);
+            });
             if response.double_clicked() {
-                view.actions.push(Action::EditSkill(id));
+                view.actions.push(Action::EditSkill(key.skill_id));
             }
             return;
         }
@@ -522,6 +539,11 @@ mod tests {
         let mut repo = InMemoryRepository::demo();
         let summon = repo.summon_by_id(1013).unwrap().unwrap();
         let mut bundle = loader::load_chain(&mut repo, &summon).unwrap();
+        // This fixture checks group rows and actions without an asset index. Missing-icon
+        // lookups would request asynchronous repaints unrelated to those assertions.
+        for skill in bundle.skill_display.values_mut() {
+            skill.icon_file_name = None;
+        }
         bundle.trees = Default::default();
         let row = |slot, group_id| SkillTreeEntry {
             skill_id: 40019,

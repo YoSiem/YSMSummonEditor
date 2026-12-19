@@ -30,24 +30,39 @@ pub(super) async fn commit(client: &mut SqlClient, request: &CommitRequest) -> S
     }
 }
 
-async fn apply(client: &mut SqlClient, request: &CommitRequest) -> SqlResult<CommitResult> {
-    let mut result = CommitResult::default();
+pub(super) async fn apply(client: &mut SqlClient, request: &CommitRequest) -> SqlResult<CommitResult> {
+    let mut result = CommitResult {
+        inserted_summons: request.summon_inserts.len(),
+        inserted_strings: request.string_inserts.len(),
+        ..Default::default()
+    };
 
-    let mut last_cloned_tree_id = 0;
+    if !request.string_inserts.is_empty() {
+        client
+            .simple_query(ysm_core::sql_script::string_inserts(&request.string_inserts, false))
+            .await?
+            .into_results()
+            .await?;
+    }
+    for insert in &request.skill_inserts {
+        let sql = ysm_core::sql_script::sql_server_skill_insert(insert);
+        client.simple_query(sql).await?.into_results().await?;
+        result.inserted_skills += 1;
+    }
+
+    if !request.summon_inserts.is_empty() {
+        client
+            .simple_query(ysm_core::sql_script::summon_inserts(&request.summon_inserts, false))
+            .await?
+            .into_results()
+            .await?;
+    }
     for tree in &request.trees {
         let target_tree_id = if tree.clone_if_shared {
             let Some(column) = tree_slot_column(tree.slot) else {
                 continue;
             };
-            let next = scalar_i32(
-                client,
-                "SELECT ISNULL(MAX(skill_tree_id), 0) + 1 FROM SkillTreeResource WITH (UPDLOCK, HOLDLOCK);",
-            )
-            .await?;
-            // A previous clone without rows leaves MAX unchanged; never hand out the same ID twice.
-            let new_id = next.max(last_cloned_tree_id + 1);
-            last_cloned_tree_id = new_id;
-
+            let new_id = scalar_i32(client, ysm_core::sql_script::SQL_SERVER_NEXT_TREE_ID).await?;
             let sql = format!("UPDATE SummonResource SET [{column}] = @P1 WHERE id = @P2;");
             client.execute(sql, &[&new_id, &tree.summon_id]).await?;
             new_id
@@ -133,24 +148,21 @@ async fn apply(client: &mut SqlClient, request: &CommitRequest) -> SqlResult<Com
         let assignments: Vec<String> = (1..=slots.len()).map(|i| format!("[skill_id_{i}] = @P{}", i + 2)).collect();
         let columns: Vec<String> = (1..=slots.len()).map(|i| format!("[skill_id_{i}]")).collect();
         let placeholders: Vec<String> = (1..=slots.len()).map(|i| format!("@P{}", i + 2)).collect();
-        let sql = format!(
-            "IF EXISTS (SELECT 1 FROM [SummonRandomSkillResource] WHERE [sid] = @P1)
-             BEGIN
-                 UPDATE [SummonRandomSkillResource]
-                 SET [use_code] = @P2, {}
-                 WHERE [sid] = @P1;
-             END
-             ELSE
-             BEGIN
-                 INSERT INTO [SummonRandomSkillResource]
-                 ([sid], [use_code], {})
-                 VALUES
-                 (@P1, @P2, {});
-             END",
-            assignments.join(", "),
+        let insert = format!(
+            "INSERT INTO [SummonRandomSkillResource] ([sid], [use_code], {}) VALUES (@P1, @P2, {});",
             columns.join(", "),
             placeholders.join(", ")
         );
+        let sql = if group.insert_only() {
+            insert
+        } else {
+            format!(
+                "IF EXISTS (SELECT 1 FROM [SummonRandomSkillResource] WHERE [sid] = @P1)
+                     UPDATE [SummonRandomSkillResource] SET [use_code] = @P2, {} WHERE [sid] = @P1;
+                 ELSE {insert}",
+                assignments.join(", ")
+            )
+        };
         let mut query = Query::new(sql);
         query.bind(group.group_id);
         query.bind(group.use_code());
@@ -255,7 +267,7 @@ fn bind_field(query: &mut Query<'_>, change: &FieldChange) {
             FieldKind::I64 => query.bind(Option::<i64>::None),
             FieldKind::F32 => query.bind(Option::<f32>::None),
             FieldKind::F64 => query.bind(Option::<f64>::None),
-            FieldKind::Decimal => query.bind(Option::<Decimal>::None),
+            FieldKind::Decimal | FieldKind::FixedDecimal { .. } => query.bind(Option::<Decimal>::None),
             FieldKind::Text | FieldKind::Unsupported => query.bind(Option::<Cow<'_, str>>::None),
         },
     }

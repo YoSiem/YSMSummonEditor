@@ -6,6 +6,7 @@ use ysm_core::model::{SummonListFilter, SummonListItem};
 use ysm_core::session::{EditSession, TreeRef, TreeState};
 use ysm_data::AppSettings;
 
+use crate::widgets::game_tooltip::HoverTooltips;
 use crate::worker::{Failure, FailureKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,7 @@ impl ConnectionStatus {
 }
 
 pub struct AppState {
+    pub hover_tooltips: HoverTooltips,
     pub settings: AppSettings,
     pub demo: bool,
     pub connection: ConnectionStatus,
@@ -71,6 +73,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(settings: AppSettings, demo: bool) -> Self {
         Self {
+            hover_tooltips: HoverTooltips::default(),
             settings,
             demo,
             connection: ConnectionStatus::NotConfigured,

@@ -7,7 +7,7 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Align, Layout, Margin, Stroke, Ui, Vec2};
 
 use super::ViewContext;
-use crate::action::Action;
+use crate::action::{Action, PickerPurpose};
 use crate::icons;
 use crate::theme::{self, color, space};
 use crate::widgets::{self, Segment};
@@ -52,11 +52,20 @@ fn actions(ui: &mut Ui, view: &mut ViewContext<'_>) {
     if widgets::button(ui, icons::SETTINGS, "Settings").on_hover_text("Database connection and dump folder").clicked() {
         view.actions.push(Action::OpenSettings);
     }
+    if widgets::icon_button_enabled(ui, true, icons::ASSISTANT, "Summon assistant · ChatGPT").clicked() {
+        view.actions.push(Action::OpenAssistant);
+    }
     let stats = widgets::button_enabled(ui, state.can_open_stats(), icons::STATS, "Stats")
         .on_hover_text("Base stats, growth bonuses and the scaling calculator")
         .on_disabled_hover_text("Select a summon first");
     if stats.clicked() {
         view.actions.push(Action::OpenStats);
+    }
+    let skills = widgets::button_enabled(ui, state.connection.is_ready(), icons::ADD_SKILL, "Skills")
+        .on_hover_text("Find, edit, or create a skill")
+        .on_disabled_hover_text("Connect to a database first");
+    if skills.clicked() {
+        view.actions.push(Action::OpenSkillPicker(PickerPurpose::BrowseSkills));
     }
 
     group_divider(ui);

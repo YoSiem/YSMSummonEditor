@@ -1,0 +1,86 @@
+{
+  "skill": {
+    "133": {
+      "label": "EF_PHYSICAL_MULTIPLE_DAMAGE_KNOCK_BACK - Legacy Multi-Hit Knockback",
+      "tooltip": "SFrame displays the legacy damage multiplier, hit count and knockback distance from these fields. The current Game-Server has no combat handler for type 133. For a new working skill, use type 30017 for realtime multi-hit with knockback.",
+      "vars": {
+        "var1": "Displayed Damage Multiplier - Base (ratio)",
+        "var2": "Displayed Damage Multiplier - Per Skill Level (ratio)",
+        "var3": "Displayed Hit Count - Base",
+        "var4": "Displayed Hit Count - Per Skill Level",
+        "var6": "Displayed Enhancement Bonus (ratio)",
+        "var11": "Displayed Knockback Distance - Base",
+        "var12": "Displayed Knockback Distance - Per Skill Level"
+      }
+    },
+    "134": {
+      "label": "EF_PHYSICAL_MULTIPLE_REGION_DAMAGE_KNOCK_BACK - Legacy Area Multi-Hit Knockback",
+      "tooltip": "SFrame displays legacy multi-hit damage, knockback, area radius and target count. The current Game-Server has no combat handler for type 134.",
+      "vars": {
+        "var1": "Displayed Damage Multiplier - Base (ratio)",
+        "var2": "Displayed Damage Multiplier - Per Skill Level (ratio)",
+        "var3": "Displayed Hit Count - Base",
+        "var4": "Displayed Hit Count - Per Skill Level",
+        "var6": "Displayed Enhancement Bonus (ratio)",
+        "var7": "Displayed Area Radius",
+        "var8": "Displayed Target Count",
+        "var11": "Displayed Knockback Distance - Base",
+        "var12": "Displayed Knockback Distance - Per Skill Level"
+      }
+    },
+    "321": {
+      "label": "EF_MAGICAL_SINGLE_DAMAGE_AND_ADD_STATE - Legacy Single Magic Hit and Buff",
+      "tooltip": "Legacy SFrame enum. The current client and Game-Server have no active parameter reader for this type."
+    },
+    "322": {
+      "label": "EF_MAGICAL_MULTIPLE_DAMAGE_AND_ADD_STATE - Legacy Multiple Magic Hits and Buff",
+      "tooltip": "Legacy SFrame enum. The current client and Game-Server have no active parameter reader for this type."
+    },
+    "503": {
+      "label": "EF_ADD_SP - Legacy SP Recovery",
+      "tooltip": "The legacy SFrame tooltip reads recovery coefficients from var1 through var6. Current Game-Server has no type 503 handler. Recharge Scroll uses this value in the database for the legacy presentation.",
+      "vars": {
+        "var1": "Displayed Stat Component - Base",
+        "var2": "Displayed Stat Component - Per Skill Level (ratio)",
+        "var3": "Displayed Flat Recovery - Base",
+        "var4": "Displayed Flat Recovery - Per Skill Level",
+        "var5": "Displayed Percent Recovery - Base (percentage points)",
+        "var6": "Displayed Percent Recovery - Per Skill Level (ratio)"
+      }
+    },
+    "604": {
+      "label": "Legacy Teleport and Instance Travel",
+      "tooltip": "Travel is dispatched by skill ID. IDs 6007, 6020 and 6021 use town portal and feather handlers. IDs 64816 through 64818 and 64827 control arena, lobby and instance travel. Their travel handlers use no effect variables. A new skill with type 604 requires a server handler of its own.",
+      "vars": {}
+    },
+    "10033": {
+      "label": "EF_CREATURE_ASSIGNMENT_INCREASE - Legacy Creature Assignment Increase",
+      "tooltip": "Legacy SFrame enum. The current client and Game-Server have no active parameter reader for this type."
+    },
+    "10034": {
+      "label": "EF_CREATURE_ACQUIREMENT_INCREASE - Legacy Creature Acquisition Increase",
+      "tooltip": "Legacy SFrame enum. The current client and Game-Server have no active parameter reader for this type."
+    },
+    "10047": {
+      "label": "Collect Items (Loot Pet)",
+      "tooltip": "In the pet command window, this skill toggles automatic item collection around the pet owner. The client reads var1 as the pickup search radius in meters. The server checks that the active pet is allowed to collect items.",
+      "vars": {
+        "var1": "Pickup Range (meters)"
+      }
+    }
+  },
+  "buff": {
+    "95": {
+      "label": "Legacy Thunderbolt Blade",
+      "tooltip": "Used by Thunderbolt Blade (state 12506) in AurumisRZ. The current Game-Server defines no dedicated parameter handler for state effect type 95."
+    },
+    "3131": {
+      "label": "Legacy Move Speed Boost",
+      "tooltip": "Used by Move Speed Boost (state 1031) in AurumisRZ. The current Game-Server defines no dedicated parameter handler for state effect type 3131."
+    },
+    "3322": {
+      "label": "Legacy Miracle of Life",
+      "tooltip": "Used by Miracle of Life (state 1069) in AurumisRZ. The current Game-Server defines no dedicated parameter handler for state effect type 3322."
+    }
+  }
+}

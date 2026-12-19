@@ -1,8 +1,7 @@
 //! Parser for the game's tooltip markup.
 //!
-//! Supported tags: `<B>`, `<I>`, `<U>`, `<BR>`, `<SIZE=n>` … `</SIZE>` and
-//! colours written as `<#RRGGBB>` … `</#RRGGBB>`. Unknown tags are dropped
-//! and their text content is preserved.
+//! Supports emphasis, line breaks, sizes and colors in SFrame strings.
+//! Element icons have a colored text equivalent for environments without sprites.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TooltipSegment {
@@ -11,6 +10,7 @@ pub struct TooltipSegment {
     pub italic: bool,
     pub underline: bool,
     pub font_size: Option<f32>,
+    pub element_icon: Option<usize>,
     /// Upper-case `#RRGGBB` or `#AARRGGBB`.
     pub color_hex: Option<String>,
 }
@@ -34,6 +34,7 @@ impl Style {
             italic: self.italic > 0,
             underline: self.underline > 0,
             font_size: self.size,
+            element_icon: None,
             color_hex: self.color.clone(),
         }
     }
@@ -101,14 +102,18 @@ fn tag_ranges(source: &str) -> Vec<(usize, usize)> {
             i += 1;
             continue;
         }
-        match bytes[i + 1..].iter().position(|&b| b == b'>') {
-            // "<>" is not a tag; keep scanning after the '<'.
-            Some(0) => i += 1,
-            Some(offset) => {
+        let rest = &bytes[i + 1..];
+        if !rest.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'#')) {
+            i += 1;
+            continue;
+        }
+        match rest.iter().position(|&b| b == b'>' || b == b'<') {
+            Some(offset) if rest[offset] == b'>' => {
                 let end = i + 1 + offset + 1;
                 ranges.push((i, end));
                 i = end;
             }
+            Some(offset) => i += offset + 1,
             None => break,
         }
     }
@@ -130,13 +135,32 @@ fn handle_tag(token: &str, style: &mut Style, output: &mut Vec<TooltipSegment>) 
         "U" => style.underline += 1,
         "/U" => style.underline = style.underline.saturating_sub(1),
         "/SIZE" => style.size = style.size_stack.pop().flatten(),
-        _ if upper.starts_with("SIZE=") => {
+        _ if upper.starts_with("SIZE=") || upper.starts_with("SIZE:") => {
             if let Ok(size) = token[5..].trim().parse::<f32>()
                 && size > 0.0
                 && size.is_finite()
             {
                 style.size_stack.push(style.size);
                 style.size = Some(size);
+            }
+        }
+        _ if upper.starts_with("ICON:") => {
+            const ELEMENTS: &[(&str, &str)] = &[
+                ("Neutral", "#E2E5EA"),
+                ("Fire", "#FFA35D"),
+                ("Water", "#76C8FF"),
+                ("Wind", "#AFF999"),
+                ("Earth", "#D4B586"),
+                ("Light", "#FFE79D"),
+                ("Dark", "#D7A7FF"),
+            ];
+            if let Ok(id) = token[5..].trim().parse::<usize>()
+                && let Some(&(label, color)) = ELEMENTS.get(id)
+            {
+                let mut segment = style.segment(label);
+                segment.element_icon = Some(id);
+                segment.color_hex = Some(color.into());
+                output.push(segment);
             }
         }
         _ if token.starts_with("/#") => style.color = style.color_stack.pop().flatten(),
@@ -172,6 +196,16 @@ mod tests {
                 s.text == "Gold" && s.font_size == Some(18.0) && s.color_hex.as_deref() == Some("#FFAA00")
             })
         );
+    }
+
+    #[test]
+    fn accepts_sframe_colon_sizes_and_keeps_the_element_on_its_line() {
+        let segments = parse("<b><size:13>Enflame</b><size:10><BR><icon:1> Magic");
+        assert_eq!(segments[0].font_size, Some(13.0));
+        assert!(segments[0].bold);
+        assert_eq!(segments.last().unwrap().font_size, Some(10.0));
+        assert_eq!(to_plain_text("<icon:1> Magic"), "Fire Magic");
+        assert_eq!(to_plain_text("<#FFFFFF>3 < 5 and 5 > 3<br>Yes"), "3 < 5 and 5 > 3\nYes");
     }
 
     #[test]

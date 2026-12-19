@@ -51,15 +51,36 @@ YSM Summon Editor is a single executable with nothing to install. Every edit is 
 - Add skills by name through a search picker instead of typing raw IDs.
 - Duplicate and delete rows, with full **undo and redo**.
 - An *Effective Skills* view merges the trees of an evolution by skill and level, and edits made there apply to every merged row.
-- Rich in-game tooltips, rendered with the game's own colours and formatting.
+- In-game skill tooltips resolve `StringResource` templates, effect formulas, and applied states. Tree tooltips use the row's skill level cap and show the preview stats used for the calculation.
 
 **Edit skills, random groups and stats**
 
-- A skill editor for every `SkillResource` column, with typed validation and a curated list of the fields you change most.
+- Open **Skills** to edit a skill or create one from a template. Creation goes from **Choose effect** to **Configure** and **Review**, where you enter a new ID. When changing the effect, you can reset its parameters or keep the current values. The catalog includes unused effects. **Advanced** provides access to the original `SkillResource` fields.
+- The live tooltip updates as you change values. Set a skill level, card enhancement, and character stats to check the result. **Skill settings** includes the name and tooltip string IDs inherited from a template, and the linked-state panel explains which state effects the skill applies.
 - In either the skill tree or **Effective Skills**, click the chevron to see a group’s candidates under the row. Double-click a candidate to edit the skill, or click the dice to edit the group. The group editor includes search, a 15-skill limit and automatic sorting and `use_code`.
 - In **Stats**, inspect points at any level and use the legend to toggle individual stats. Clicking or dragging across the chart updates the calculator to the form at that level.
 - **Tune Stage 3** compares **Gentle**, **Balanced** and **Strong** over levels 150–200. Each preset uses the summon’s base stats and earlier growth to suggest values for zero rates. Choose a preset to preview it, then click **Apply** to stage it for the normal save review.
 - The MariaDB chart follows AurumisRZ’s evolution chain up to level 200, with transitions at the first eligible levels. Each form uses its own base stats and bonus. Enhance scales base stats before the level bonus is added.
+
+**Summon assistant (optional)**
+
+The chat icon beside **Settings** opens the [assistant window](docs/screenshots/assistant.png). Sign in through **Settings → ChatGPT**. Select a summon and an evolution, then send a message. The same settings tab shows the input, cached input and output tokens reported for requests made by this editor. The assistant uses the OpenAI Codex CLI with your ChatGPT plan. Install a current native Codex CLI on PATH or use a supported ChatGPT/Codex desktop installation. This module requires a plan with Codex access.
+
+The default model is **GPT-6.2 Sol**. **Discuss** streams design conversations and inline prototypes. **Agent → Run task** works through a plan, inspects records, edits a private workspace and tests the materialized result. The agent continues unfinished work on the same Codex thread, can stop for a decision, and can recover a checkpoint after an interruption. Review verified operations before choosing **Stage proposal** and **Save**.
+
+Each conversation starts with the selected evolution chain, staged values and skill examples. For an underperforming pet the assistant can find peers by form, rarity and role, inspect their growth and trees, and search real skill mechanics for a new signature ability. It can expand the current selection, including unsaved edits, when it needs individual rows or templates. Requests for Unity skills include two existing examples when available.
+
+Concrete designs appear [directly in the conversation](docs/screenshots/assistant-skill-preview.png). Hover a temporary skill's icon or name for its in-game tooltip and use the rank slider to compare values. Skill edits show the current and proposed versions at the same rank. Stat and growth proposals show the actual values before and after. Earlier proposals stay with their messages. **Prepare changes** reviews the previewed operations with their original donor data. Closing the chat window keeps the conversation until you choose **New chat** or exit the editor.
+
+The assistant can edit or create skills, build random groups, tune stats, and create a standalone summon with its own card and skill trees from a selected donor. It can draw a pixel-art skill icon. **Stage proposal** adds the validated operations to your session as one undo step. When the proposal includes artwork, staging also writes a new PNG in the configured dump folder. Database changes go through the usual **Save** review. Distributing the new resources and icon to game clients is a separate step.
+
+The [assistant examples](examples/assistant) contain the numbered MariaDB change scripts exported during an in-app ChatGPT session and its generated skill icon. The scripts use IDs allocated against the same Arcadia snapshot. They are intended to be reviewed in numeric order.
+
+**Console and MCP**
+
+The `ysm` console binary exposes search, inspection, versioned drafts, assertions, SQL and PNG export, transactional commits and persisted-row verification. `ysm mcp` exposes the same workspace over stdio. The repository includes a project-local Codex registration. The GUI imports and exports the same drafts used by external agents.
+
+[CLI and MCP guide](docs/agent-workbench.md) · [Instructions for agents](AGENTS.md) · [Demo draft exported by the desktop agent](examples/assistant/demo-ember-trial.ysm.json)
 
 **Save safely**
 
@@ -158,19 +179,20 @@ Requires [Rust](https://rustup.rs) 1.88 or newer on Windows.
 ```powershell
 git clone https://github.com/YoSiem/YSMSummonEditor.git
 cd YSMSummonEditor
-cargo build --release -p ysm-summon-editor
+cargo build --release --locked --workspace
 ```
 
-The executable is written to `target\release\ysm-summon-editor.exe`.
+The build produces the desktop editor at `target\release\ysm-summon-editor.exe` and the console/MCP server at `target\release\ysm.exe`.
 
 ## Architecture
 
-The workspace has three crates with strict one-way dependencies:
+The workspace has four crates with strict one-way dependencies:
 
 | Crate | Responsibility |
 |---|---|
 | [`ysm-core`](crates/ysm-core) | Pure domain logic with no IO: models, the edit session with undo/redo, save planning, review rows, SQL script generation, the stat scaling calculator and the tooltip markup parser. |
 | [`ysm-data`](crates/ysm-data) | The `SummonRepository` trait with SQL Server, MariaDB and in-memory implementations, plus settings, `.env.local` loading and the asset index. |
+| [`ysm-agent`](crates/ysm-agent) | Shared research and draft workspace, review tokens, SQL export, readback verification, and the `ysm` CLI/MCP server. |
 | [`ysm-summon-editor`](crates/ysm-summon-editor) | The [egui](https://github.com/emilk/egui) application: views, dialogs and the background worker. |
 
 The UI thread never queries the database or decodes an image. Views push actions, the application reduces them, and a worker thread owns the connection:

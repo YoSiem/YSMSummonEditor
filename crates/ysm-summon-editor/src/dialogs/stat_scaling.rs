@@ -568,7 +568,12 @@ mod tests {
                     textures = Some(TextureStore::new(ui.ctx()));
                     return;
                 };
-                let mut env = DialogContext { session: &session, textures, actions: &mut Vec::new() };
+                let mut env = DialogContext {
+                    session: &session,
+                    hover_tooltips: &Default::default(),
+                    textures,
+                    actions: &mut Vec::new(),
+                };
                 dialog.show(ui.ctx(), egui::Id::new("test-stat-scaling"), &mut env);
             },
             StatScalingDialog::new("Demo".into(), &snapshot, &snapshot, &[], GrowthModel::Legacy, Vec::new()),

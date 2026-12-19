@@ -19,14 +19,26 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
-use ysm_core::commit::{CommitRequest, CommitResult};
+use ysm_agent::readback::SaveReceipt;
+use ysm_core::commit::CommitRequest;
+#[cfg(test)]
+use ysm_core::commit::CommitResult;
 use ysm_core::model::{CreatureEnhance, SkillDisplay, StatScalingSnapshot, SummonListFilter, SummonListItem};
 use ysm_core::random_group::RandomSkillGroup;
 use ysm_core::save_plan::UsageReport;
 use ysm_core::session::{ChainBundle, TreeRef};
+use ysm_core::skill_tooltip::SkillTooltipView;
 use ysm_core::value::SkillRecord;
 use ysm_data::repository::SKILL_SEARCH_LIMIT;
+use ysm_data::skill_tooltips::{SkillTooltipData, SkillTooltipQuery};
 use ysm_data::{AssetIndex, DataError, DbSettings, InMemoryRepository, SqlRepository, SummonRepository, loader};
+
+mod assistant_read;
+pub use assistant_read::{AssistantRead, AssistantReader};
+use std::sync::atomic::{AtomicU64, Ordering};
+mod skill_hover;
+pub(crate) use skill_hover::render_at_rank;
+pub use skill_hover::{SkillHoverKey, SkillHoverRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -83,8 +95,12 @@ impl From<DataError> for Failure {
 pub type Outcome<T> = Result<T, Failure>;
 
 pub enum Command {
+    AssistantRead(AssistantRead),
+    AssistantInputs(crate::assistant::ContextRequest),
     /// Switch to the database described by the settings and verify it.
     Connect(DbSettings),
+    /// Release the prior repository when the active configuration is cleared.
+    Disconnect,
     /// Switch to the built-in demo data.
     UseDemo,
     /// Try a connection without touching the active repository.
@@ -98,6 +114,10 @@ pub enum Command {
         summon: SummonListItem,
         generation: u64,
     },
+    LoadDraftTarget {
+        path: PathBuf,
+        generation: u64,
+    },
     LoadSkillDisplay {
         ids: Vec<i32>,
     },
@@ -107,6 +127,19 @@ pub enum Command {
     LoadSkillRecord {
         skill_id: i32,
     },
+    LoadSkillTooltip {
+        generation: u64,
+        query: Box<SkillTooltipQuery>,
+    },
+    CheckSkillId {
+        generation: u64,
+        skill_id: i32,
+    },
+    LoadSkillTemplate {
+        skill_id: i32,
+        draft: Option<Box<(SkillRecord, String)>>,
+    },
+    LoadSkillHover(Box<SkillHoverRequest>),
     LoadScaling {
         summon_id: i32,
         earlier_ids: Vec<i32>,
@@ -126,6 +159,7 @@ pub enum Command {
     },
     Commit {
         request: CommitRequest,
+        chain_ids: Vec<i32>,
     },
 }
 
@@ -138,10 +172,14 @@ enum Replaceable {
 }
 
 impl Command {
+    fn rebinds_repository(&self) -> bool {
+        matches!(self, Self::Connect(_) | Self::Disconnect | Self::UseDemo)
+    }
+
     fn replaceable(&self) -> Option<Replaceable> {
         match self {
             Command::SearchSummons { .. } => Some(Replaceable::SummonSearch),
-            Command::LoadChain { .. } => Some(Replaceable::ChainLoad),
+            Command::LoadChain { .. } | Command::LoadDraftTarget { .. } => Some(Replaceable::ChainLoad),
             Command::SearchSkills { .. } => Some(Replaceable::SkillSearch),
             _ => None,
         }
@@ -150,7 +188,13 @@ impl Command {
     /// The event that reports this command as failed.
     fn failed(&self, failure: Failure) -> Event {
         match self {
+            Command::AssistantRead(job) => {
+                job.finish(Err(failure.message));
+                Event::AssistantReadFinished
+            }
+            Command::AssistantInputs(_) => Event::AssistantInputs(Err(failure)),
             Command::Connect(_) | Command::UseDemo => Event::Connected(Err(failure)),
+            Command::Disconnect => Event::Disconnected,
             Command::TestConnection(_) => Event::ConnectionTested(Err(failure)),
             // The index has no failure channel; an empty one is the honest result.
             Command::BuildAssetIndex(_) => Event::AssetIndexBuilt(Arc::new(AssetIndex::empty())),
@@ -160,12 +204,27 @@ impl Command {
             Command::LoadChain { summon, generation } => {
                 Event::ChainLoaded { generation: *generation, summon: summon.clone(), result: Err(failure) }
             }
+            Command::LoadDraftTarget { generation, .. } => {
+                Event::DraftTargetLoaded { generation: *generation, result: Err(failure) }
+            }
             Command::LoadSkillDisplay { .. } => Event::SkillDisplayLoaded(Err(failure)),
             Command::LoadRandomGroups { ids } => {
                 Event::RandomGroupsLoaded { requested: ids.clone(), result: Err(failure) }
             }
             Command::LoadSkillRecord { skill_id } => {
                 Event::SkillRecordLoaded { skill_id: *skill_id, result: Err(failure) }
+            }
+            Command::LoadSkillTooltip { generation, .. } => {
+                Event::SkillTooltipLoaded { generation: *generation, result: Err(failure) }
+            }
+            Command::CheckSkillId { generation, .. } => {
+                Event::SkillIdChecked { generation: *generation, result: Err(failure) }
+            }
+            Command::LoadSkillTemplate { skill_id, .. } => {
+                Event::SkillTemplateLoaded { skill_id: *skill_id, draft_name: None, result: Err(failure) }
+            }
+            Command::LoadSkillHover(request) => {
+                Event::SkillHoverLoaded { key: request.key, generation: request.generation, result: Err(failure) }
             }
             Command::LoadScaling { .. } => Event::ScalingLoaded(Err(failure)),
             Command::SearchSkills { generation, .. } => {
@@ -181,19 +240,27 @@ impl Command {
 }
 
 pub enum Event {
+    AssistantReadFinished,
+    AssistantInputs(Outcome<Box<ysm_core::assistant::Inputs>>),
     Connected(Outcome<String>),
+    Disconnected,
     ConnectionTested(Outcome<String>),
     AssetIndexBuilt(Arc<AssetIndex>),
     SummonsFound { generation: u64, result: Outcome<Vec<SummonListItem>> },
     ChainLoaded { generation: u64, summon: SummonListItem, result: Outcome<Box<ChainBundle>> },
+    DraftTargetLoaded { generation: u64, result: Outcome<Box<(ysm_agent::DraftFile, ChainBundle)>> },
     SkillDisplayLoaded(Outcome<Vec<SkillDisplay>>),
     RandomGroupsLoaded { requested: Vec<i32>, result: Outcome<Vec<RandomSkillGroup>> },
     SkillRecordLoaded { skill_id: i32, result: Outcome<SkillRecord> },
+    SkillTooltipLoaded { generation: u64, result: Outcome<Box<SkillTooltipData>> },
+    SkillIdChecked { generation: u64, result: Outcome<bool> },
+    SkillTemplateLoaded { skill_id: i32, draft_name: Option<String>, result: Outcome<SkillRecord> },
+    SkillHoverLoaded { key: SkillHoverKey, generation: u64, result: Outcome<SkillTooltipView> },
     ScalingLoaded(Outcome<ScalingData>),
     SkillsFound { generation: u64, result: Outcome<Vec<SkillDisplay>> },
     NextRandomGroupId { tree: TreeRef, uid: u64, result: Outcome<i32> },
     SaveAnalyzed(Outcome<UsageReport>),
-    Committed(Outcome<CommitResult>),
+    Committed(Outcome<SaveReceipt>),
 }
 
 pub struct ScalingData {
@@ -206,13 +273,21 @@ impl Event {
     /// The failure this event reports, if any.
     pub fn failure(&self) -> Option<&Failure> {
         match self {
+            Event::AssistantReadFinished => None,
+            Event::AssistantInputs(result) => result.as_ref().err(),
             Event::Connected(result) | Event::ConnectionTested(result) => result.as_ref().err(),
+            Event::Disconnected => None,
             Event::AssetIndexBuilt(_) => None,
             Event::SummonsFound { result, .. } => result.as_ref().err(),
             Event::ChainLoaded { result, .. } => result.as_ref().err(),
+            Event::DraftTargetLoaded { result, .. } => result.as_ref().err(),
             Event::SkillDisplayLoaded(result) => result.as_ref().err(),
             Event::RandomGroupsLoaded { result, .. } => result.as_ref().err(),
             Event::SkillRecordLoaded { result, .. } => result.as_ref().err(),
+            Event::SkillTooltipLoaded { result, .. } => result.as_ref().err(),
+            Event::SkillIdChecked { result, .. } => result.as_ref().err(),
+            Event::SkillTemplateLoaded { result, .. } => result.as_ref().err(),
+            Event::SkillHoverLoaded { result, .. } => result.as_ref().err(),
             Event::ScalingLoaded(result) => result.as_ref().err(),
             Event::SkillsFound { result, .. } => result.as_ref().err(),
             Event::NextRandomGroupId { result, .. } => result.as_ref().err(),
@@ -224,37 +299,67 @@ impl Event {
     /// Whether the event is the answer to a request against the active
     /// repository, and so says something about the state of its connection.
     pub fn is_repository_answer(&self) -> bool {
-        !matches!(self, Event::Connected(_) | Event::ConnectionTested(_) | Event::AssetIndexBuilt(_))
+        !matches!(
+            self,
+            Event::AssistantReadFinished
+                | Event::Connected(_)
+                | Event::Disconnected
+                | Event::ConnectionTested(_)
+                | Event::AssetIndexBuilt(_)
+        )
     }
 }
 
 pub struct WorkerHandle {
     commands: Sender<Command>,
-    events: Receiver<Event>,
+    events: Receiver<(u64, Event)>,
     alive: Cell<bool>,
+    connection: Arc<AtomicU64>,
 }
 
 impl WorkerHandle {
+    #[cfg(test)]
+    pub(crate) fn without_thread() -> (Self, Receiver<Command>) {
+        let (commands, incoming) = channel();
+        let (_, events) = channel();
+        (Self { commands, events, alive: Cell::new(true), connection: Arc::default() }, incoming)
+    }
+
     /// Starts the worker thread. `ctx` is used to wake the UI when an event is ready.
     pub fn spawn(ctx: egui::Context) -> Self {
         let (command_tx, command_rx) = channel::<Command>();
-        let (event_tx, event_rx) = channel::<Event>();
+        let (event_tx, event_rx) = channel();
 
         let spawned = std::thread::Builder::new()
             .name("ysm-worker".into())
             .spawn(move || run(Worker::new(), command_rx, event_tx, ctx));
 
-        Self { commands: command_tx, events: event_rx, alive: Cell::new(spawned.is_ok()) }
+        Self { commands: command_tx, events: event_rx, alive: Cell::new(spawned.is_ok()), connection: Arc::default() }
+    }
+
+    pub fn assistant_reader(&self) -> AssistantReader {
+        AssistantReader {
+            commands: self.commands.clone(),
+            cancel: None,
+            generation: self.connection.load(Ordering::Acquire),
+            connection: Arc::clone(&self.connection),
+        }
     }
 
     pub fn send(&self, command: Command) {
+        if command.rebinds_repository() {
+            self.connection.fetch_add(1, Ordering::AcqRel);
+        }
         if self.commands.send(command).is_err() {
             self.alive.set(false);
         }
     }
 
     pub fn try_recv(&self) -> Option<Event> {
-        self.events.try_recv().ok()
+        let current = self.connection.load(Ordering::Acquire);
+        self.events.try_iter().find_map(|(generation, event)| {
+            (generation == current || matches!(event, Event::AssetIndexBuilt(_))).then_some(event)
+        })
     }
 
     /// `false` once the worker thread is gone and commands can no longer be answered.
@@ -263,8 +368,9 @@ impl WorkerHandle {
     }
 }
 
-fn run(mut worker: Worker, commands: Receiver<Command>, events: Sender<Event>, ctx: egui::Context) {
+fn run(mut worker: Worker, commands: Receiver<Command>, events: Sender<(u64, Event)>, ctx: egui::Context) {
     let mut queue: VecDeque<Command> = VecDeque::new();
+    let mut generation = 0;
     loop {
         if queue.is_empty() {
             match commands.recv() {
@@ -278,7 +384,10 @@ fn run(mut worker: Worker, commands: Receiver<Command>, events: Sender<Event>, c
         let Some(command) = next_command(&mut queue) else {
             continue;
         };
-        if events.send(worker.handle_guarded(&command)).is_err() {
+        if command.rebinds_repository() {
+            generation += 1;
+        }
+        if events.send((generation, worker.handle_guarded(&command))).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -354,6 +463,13 @@ impl Worker {
 
     fn handle(&mut self, command: &Command) -> Event {
         match command {
+            Command::AssistantRead(job) => {
+                job.finish(self.repository.as_deref_mut().ok_or_else(|| "The editor is disconnected.".into()));
+                Event::AssistantReadFinished
+            }
+            Command::AssistantInputs(request) => {
+                Event::AssistantInputs(self.with_repository(|repo| request.load(repo).map(Box::new)))
+            }
             Command::Connect(settings) => {
                 self.repository = None;
                 self.source = Source::Database(settings.clone());
@@ -363,6 +479,11 @@ impl Worker {
                     Ok(version)
                 });
                 Event::Connected(result.map_err(Failure::from))
+            }
+            Command::Disconnect => {
+                self.source = Source::None;
+                self.repository = None;
+                Event::Disconnected
             }
             Command::UseDemo => {
                 let mut repository = InMemoryRepository::demo();
@@ -385,6 +506,16 @@ impl Worker {
                 let result = self.with_repository(|r| loader::load_chain(r, summon)).map(Box::new);
                 Event::ChainLoaded { generation: *generation, summon: summon.clone(), result }
             }
+            Command::LoadDraftTarget { path, generation } => {
+                let result = self.with_repository(|r| {
+                    let draft = crate::assistant::read_draft(path).map_err(DataError::Invalid)?;
+                    let summon = r
+                        .summon_by_id(draft.summon_id)?
+                        .ok_or_else(|| DataError::NotFound(format!("Summon {}", draft.summon_id)))?;
+                    Ok(Box::new((draft, loader::load_chain(r, &summon)?)))
+                });
+                Event::DraftTargetLoaded { generation: *generation, result }
+            }
             Command::LoadSkillDisplay { ids } => Event::SkillDisplayLoaded(
                 self.with_repository(|r| r.skill_display(ids)).map(|found| found.into_values().collect()),
             ),
@@ -394,7 +525,38 @@ impl Worker {
             }
             Command::LoadSkillRecord { skill_id } => Event::SkillRecordLoaded {
                 skill_id: *skill_id,
-                result: self.with_repository(|r| r.skill_record(*skill_id)),
+                result: self.with_repository(|r| r.skill_edit_record(*skill_id)),
+            },
+            Command::LoadSkillTooltip { generation, query } => Event::SkillTooltipLoaded {
+                generation: *generation,
+                result: self.with_repository(|r| r.skill_tooltip_data(query)).map(Box::new),
+            },
+            Command::CheckSkillId { generation, skill_id } => Event::SkillIdChecked {
+                generation: *generation,
+                result: self
+                    .with_repository(|repo| repo.skill_display(&[*skill_id]).map(|rows| rows.contains_key(skill_id))),
+            },
+            Command::LoadSkillTemplate { skill_id, draft } => Event::SkillTemplateLoaded {
+                skill_id: *skill_id,
+                draft_name: draft.as_ref().map(|draft| draft.1.clone()),
+                result: self.with_repository(|r| {
+                    let mut record = r.skill_template(*skill_id)?;
+                    if let Some(draft) = draft {
+                        for field in record.fields.iter_mut().filter(|field| !field.is_read_only()) {
+                            if let Some(draft_field) =
+                                draft.0.field(&field.name).filter(|source| source.kind == field.kind)
+                            {
+                                field.value = draft_field.value.clone();
+                            }
+                        }
+                    }
+                    Ok(record)
+                }),
+            },
+            Command::LoadSkillHover(request) => Event::SkillHoverLoaded {
+                key: request.key,
+                generation: request.generation,
+                result: self.with_repository(|repo| skill_hover::load(repo, request)),
             },
             Command::LoadScaling { summon_id, earlier_ids } => Event::ScalingLoaded(self.with_repository(|repo| {
                 let current = repo.stat_scaling(*summon_id)?;
@@ -413,7 +575,9 @@ impl Worker {
             Command::AnalyzeSave { request, session_tree_ids } => {
                 Event::SaveAnalyzed(self.with_repository(|r| loader::analyze_save(r, request, session_tree_ids)))
             }
-            Command::Commit { request } => Event::Committed(self.with_repository(|r| r.commit(request))),
+            Command::Commit { request, chain_ids } => {
+                Event::Committed(self.with_repository(|r| ysm_agent::readback::save_and_verify(r, request, chain_ids)))
+            }
         }
     }
 }
@@ -441,6 +605,7 @@ mod tests {
         ConnectionLost,
         TimedOut,
         Rejected,
+        CommittedReadError,
     }
 
     struct StubRepository(Behaviour);
@@ -452,6 +617,7 @@ mod tests {
                 Behaviour::ConnectionLost => Err(DataError::Connection("socket closed".into())),
                 Behaviour::TimedOut => Err(DataError::Timeout("no response".into())),
                 Behaviour::Rejected => Err(DataError::Query("syntax error".into())),
+                Behaviour::CommittedReadError => Err(DataError::Connection("connection lost during readback".into())),
             }
         }
     }
@@ -509,7 +675,11 @@ mod tests {
             self.respond()
         }
         fn commit(&mut self, _: &CommitRequest) -> ysm_data::Result<CommitResult> {
-            self.respond()
+            if matches!(self.0, Behaviour::CommittedReadError) {
+                Ok(CommitResult { updated_skills: 1, ..Default::default() })
+            } else {
+                self.respond()
+            }
         }
     }
 
@@ -517,12 +687,52 @@ mod tests {
         Worker { repository: Some(Box::new(StubRepository(behaviour))), source: Source::None }
     }
 
+    #[test]
+    fn read_error_after_database_commit_returns_a_confirmed_save_with_warning() {
+        use ysm_core::commit::SkillUpdate;
+        let command = Command::Commit {
+            request: CommitRequest { skills: vec![SkillUpdate { skill_id: 1, changes: vec![] }], ..Default::default() },
+            chain_ids: vec![1],
+        };
+        let event = worker_with(Behaviour::CommittedReadError).handle_guarded(&command);
+        let Event::Committed(Ok(receipt)) = event else { panic!("commit confirmation must survive readback failure") };
+        assert_eq!(receipt.written.updated_skills, 1);
+        assert!(!receipt.readback.verified());
+        assert!(receipt.readback.read_error.unwrap().contains("connection lost during readback"));
+    }
+
     fn search(generation: u64) -> Command {
         Command::SearchSummons { filter: SummonListFilter::default(), generation }
     }
 
+    #[test]
+    fn disconnect_filters_queued_repository_results_and_releases_the_old_repository() {
+        let handle = WorkerHandle::spawn(egui::Context::default());
+        handle.send(Command::UseDemo);
+        handle.send(Command::LoadSkillDisplay { ids: vec![1] });
+        handle.send(Command::Disconnect);
+        handle.send(search(19));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut disconnected = false;
+        loop {
+            match handle.try_recv() {
+                Some(Event::Disconnected) => disconnected = true,
+                Some(Event::SummonsFound { generation: 19, result: Err(e) }) => {
+                    assert!(disconnected);
+                    assert_eq!(e.kind, FailureKind::NotConnected);
+                    break;
+                }
+                Some(_) => panic!("A result from the previous repository reached the UI"),
+                None => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
     fn commit() -> Command {
-        Command::Commit { request: CommitRequest::default() }
+        Command::Commit { request: CommitRequest::default(), chain_ids: Vec::new() }
     }
 
     fn kind_of(event: &Event) -> Option<FailureKind> {
@@ -576,6 +786,7 @@ mod tests {
             Command::LoadSkillDisplay { ids: vec![1] },
             Command::LoadRandomGroups { ids: vec![2] },
             Command::LoadSkillRecord { skill_id: 3 },
+            Command::LoadSkillTemplate { skill_id: 3, draft: None },
             Command::LoadScaling { summon_id: 4, earlier_ids: vec![2, 3] },
             Command::SearchSkills { text: String::new(), generation: 5 },
             Command::NextRandomGroupId { tree, uid: 6 },
@@ -620,7 +831,7 @@ mod tests {
     fn events_know_whether_they_speak_for_the_repository() {
         let lost = || Failure { kind: FailureKind::Connection, message: "x".into() };
         assert!(Event::SummonsFound { generation: 1, result: Err(lost()) }.is_repository_answer());
-        assert!(Event::Committed(Ok(CommitResult::default())).is_repository_answer());
+        assert!(Event::Committed(Ok(SaveReceipt::default())).is_repository_answer());
         assert!(!Event::ConnectionTested(Err(lost())).is_repository_answer());
         assert!(!Event::Connected(Err(lost())).is_repository_answer());
     }

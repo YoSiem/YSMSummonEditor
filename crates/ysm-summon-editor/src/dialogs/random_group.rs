@@ -42,7 +42,7 @@ impl RandomGroupDialog {
             original: group.skill_ids().to_vec(),
             members: group.skill_ids().to_vec(),
             known: HashMap::new(),
-            search: SkillSearch::new(),
+            search: SkillSearch::new(true),
             load_error: None,
         }
     }
@@ -243,7 +243,12 @@ mod tests {
                     fixture.textures = Some(TextureStore::new(ctx));
                     return;
                 };
-                let mut env = DialogContext { session: &fixture.session, textures, actions: &mut fixture.actions };
+                let mut env = DialogContext {
+                    session: &fixture.session,
+                    hover_tooltips: &Default::default(),
+                    textures,
+                    actions: &mut fixture.actions,
+                };
                 fixture.dialog.show(ctx, egui::Id::new("random-group-test"), &mut env);
             },
             Fixture {

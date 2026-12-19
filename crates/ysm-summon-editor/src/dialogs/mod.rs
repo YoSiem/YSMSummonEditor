@@ -20,6 +20,7 @@ use ysm_core::session::EditSession;
 
 use crate::action::Action;
 use crate::textures::TextureStore;
+use crate::widgets::game_tooltip::HoverTooltips;
 use crate::worker::Event;
 
 pub use message::MessageDialog;
@@ -27,6 +28,7 @@ pub use message::MessageDialog;
 /// What a dialog may read and use while drawing.
 pub struct DialogContext<'a> {
     pub session: &'a EditSession,
+    pub hover_tooltips: &'a HoverTooltips,
     pub textures: &'a mut TextureStore,
     pub actions: &'a mut Vec<Action>,
 }
@@ -65,7 +67,8 @@ impl Dialog {
             Dialog::Settings(dialog) => dialog.on_event(event),
             Dialog::SkillPicker(dialog) => dialog.on_event(event),
             Dialog::RandomGroup(dialog) => dialog.on_event(event),
-            Dialog::Message(_) | Dialog::SkillEdit(_) | Dialog::StatScaling(_) | Dialog::SaveReview(_) => {}
+            Dialog::SkillEdit(dialog) => dialog.on_event(event),
+            Dialog::Message(_) | Dialog::StatScaling(_) | Dialog::SaveReview(_) => {}
         }
     }
 }

@@ -59,6 +59,10 @@ pub enum FieldKind {
     F32,
     F64,
     Decimal,
+    FixedDecimal {
+        precision: u8,
+        scale: u8,
+    },
     Text,
     /// A column type the editor shows but cannot edit (binary, date, guid…).
     Unsupported,
@@ -78,7 +82,7 @@ impl FieldKind {
             FieldKind::I64 => "bigint",
             FieldKind::F32 => "real",
             FieldKind::F64 => "float",
-            FieldKind::Decimal => "decimal",
+            FieldKind::Decimal | FieldKind::FixedDecimal { .. } => "decimal",
             FieldKind::Text => "text",
             FieldKind::Unsupported => "other",
         }
@@ -104,6 +108,8 @@ pub enum FieldValue {
 pub enum ValueError {
     #[error("'{input}' is not a valid {expected} value")]
     Invalid { input: String, expected: &'static str },
+    #[error("'{input}' does not fit decimal({precision},{scale}) in the database")]
+    DecimalRange { input: String, precision: u8, scale: u8 },
     #[error("this column type cannot be edited")]
     NotEditable,
 }
@@ -148,14 +154,22 @@ impl FieldValue {
                 }
                 FieldValue::F64(value)
             }
-            FieldKind::Decimal => {
-                if text.is_empty() {
-                    FieldValue::Decimal(Decimal::ZERO)
+            FieldKind::Decimal | FieldKind::FixedDecimal { .. } => {
+                let parsed = if text.is_empty() {
+                    Decimal::ZERO
                 } else {
-                    let parsed =
-                        Decimal::from_str(text).or_else(|_| Decimal::from_scientific(text)).map_err(|_| invalid())?;
-                    FieldValue::Decimal(parsed)
+                    Decimal::from_str(text).or_else(|_| Decimal::from_scientific(text)).map_err(|_| invalid())?
+                };
+                if let FieldKind::FixedDecimal { precision, scale } = kind {
+                    let integer = parsed.trunc().mantissa().unsigned_abs();
+                    let digits = integer.checked_ilog10().map_or(0, |ilog| ilog + 1);
+                    if digits > u32::from(precision.saturating_sub(scale))
+                        || parsed.normalize().scale() > u32::from(scale)
+                    {
+                        return Err(ValueError::DecimalRange { input: input.to_owned(), precision, scale });
+                    }
                 }
+                FieldValue::Decimal(parsed)
             }
             FieldKind::Text | FieldKind::Unsupported => unreachable!("handled above"),
         })
@@ -230,6 +244,14 @@ impl SkillRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_decimal_rejects_an_unstorable_flag_or_fraction_before_save() {
+        let kind = FieldKind::FixedDecimal { precision: 12, scale: 3 };
+        assert!(FieldValue::parse(kind, "1073741824").is_err());
+        assert!(FieldValue::parse(kind, "0.0011").is_err());
+        assert_eq!(FieldValue::parse(kind, "999999999.9990").unwrap().to_string(), "999999999.9990");
+    }
 
     #[test]
     fn parses_decimal_with_invariant_separator() {

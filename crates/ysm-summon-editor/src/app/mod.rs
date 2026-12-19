@@ -7,6 +7,7 @@
 mod actions;
 #[cfg(debug_assertions)]
 mod devtools;
+mod draft_handoff;
 mod events;
 mod save_flow;
 
@@ -34,6 +35,7 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 pub struct EditorApp {
     state: AppState,
+    assistant: crate::assistant::Chat,
     worker: WorkerHandle,
     textures: TextureStore,
     settings_store: SettingsStore,
@@ -64,6 +66,8 @@ impl EditorApp {
         let mut toasts = Toasts::default();
         let mut notes: Vec<String> = Vec::new();
         let settings_store = SettingsStore::at_default_location();
+        #[cfg(debug_assertions)]
+        let settings_store = std::env::var_os("YSM_DEV_SETTINGS").map(SettingsStore::new).unwrap_or(settings_store);
         let mut settings = settings_store.load().unwrap_or_else(|error| {
             toasts.push(ToastKind::Error, format!("Settings could not be read, using defaults. {error}"));
             AppSettings::default()
@@ -92,9 +96,23 @@ impl EditorApp {
         let mut state = AppState::new(settings, demo);
         state.status = notes.join(" ");
 
-        let mut app = Self {
+        let mut app = Self::with_state(ctx, state, settings_store, toasts, WorkerHandle::spawn(ctx.clone()));
+        app.connect();
+        app.rebuild_assets();
+        app
+    }
+
+    fn with_state(
+        ctx: &egui::Context,
+        state: AppState,
+        settings_store: SettingsStore,
+        toasts: Toasts,
+        worker: WorkerHandle,
+    ) -> Self {
+        Self {
             state,
-            worker: WorkerHandle::spawn(ctx.clone()),
+            assistant: Default::default(),
+            worker,
             textures: TextureStore::new(ctx),
             settings_store,
             dialogs: Vec::new(),
@@ -110,14 +128,17 @@ impl EditorApp {
             worker_failure_reported: false,
             #[cfg(debug_assertions)]
             dev_script: devtools::DevScript::from_env(),
-        };
-        app.connect();
-        app.rebuild_assets();
-        app
+        }
     }
 
     /// (Re)connects to the configured database, or to the demo data.
     fn connect(&mut self) {
+        self.chain_generation += 1;
+        self.summon_generation += 1;
+        self.assistant.repository_rebound();
+        self.state.summons_loading = false;
+        self.state.session.retry_missing_lookups();
+        self.state.hover_tooltips.clear();
         if self.state.demo {
             self.state.connection = ConnectionStatus::Connecting;
             self.worker.send(Command::UseDemo);
@@ -125,6 +146,7 @@ impl EditorApp {
             self.state.connection = ConnectionStatus::Connecting;
             self.worker.send(Command::Connect(self.state.settings.database.clone()));
         } else {
+            self.worker.send(Command::Disconnect);
             self.state.connection = ConnectionStatus::NotConfigured;
             self.append_status("Database is not configured. Add .env.local or set values in Settings.");
         }
@@ -174,6 +196,7 @@ impl EditorApp {
     fn load_chain(&mut self, summon: SummonListItem) {
         self.chain_generation += 1;
         self.state.session.clear();
+        self.state.hover_tooltips.clear();
         self.state.selected_summon = Some(summon.summon_id);
         self.state.selected_row = None;
         self.state.selected_effective = None;
@@ -185,6 +208,9 @@ impl EditorApp {
 
     /// Asks the worker for skills and random groups the session refers to but does not know yet.
     fn request_missing_data(&mut self) {
+        if !self.state.connection.is_ready() {
+            return;
+        }
         let skills = self.state.session.take_missing_skill_ids();
         if !skills.is_empty() {
             self.worker.send(Command::LoadSkillDisplay { ids: skills });
@@ -291,7 +317,12 @@ impl EditorApp {
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let mut env = DialogContext { session: &self.state.session, textures: &mut self.textures, actions };
+        let mut env = DialogContext {
+            session: &self.state.session,
+            hover_tooltips: &self.state.hover_tooltips,
+            textures: &mut self.textures,
+            actions,
+        };
         let mut index = 0;
         self.dialogs.retain_mut(|dialog| {
             let keep = dialog.show(ctx, egui::Id::new(("dialog", index)), &mut env);
@@ -313,6 +344,12 @@ impl EditorApp {
     }
 }
 
+impl Drop for EditorApp {
+    fn drop(&mut self) {
+        self.assistant.stop();
+    }
+}
+
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -321,6 +358,7 @@ impl eframe::App for EditorApp {
         if !self.worker.is_alive() && !std::mem::replace(&mut self.worker_failure_reported, true) {
             // Nothing will ever answer, so stop waiting for it.
             self.busy = None;
+            self.assistant.worker_stopped();
             self.state.summons_loading = false;
             self.state.chain_loading = false;
             self.toasts.push(
@@ -340,7 +378,7 @@ impl eframe::App for EditorApp {
         self.guard_close(&ctx, &mut actions);
         #[cfg(debug_assertions)]
         self.run_dev_script(&ctx, &mut actions);
-        if self.dialogs.is_empty() && self.busy.is_none() {
+        if self.dialogs.is_empty() && self.busy.is_none() && !self.assistant.open {
             self.shortcuts(&ctx, &mut actions);
         }
 
@@ -391,6 +429,7 @@ impl eframe::App for EditorApp {
             None => {}
         }
 
+        self.assistant.show(&ctx, &self.state, &mut self.textures, &mut actions);
         self.show_dialogs(&ctx, &mut actions);
         self.show_busy(&ctx);
         self.toasts.show(&ctx);

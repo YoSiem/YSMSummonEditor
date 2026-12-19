@@ -5,6 +5,7 @@
 
 use egui_phosphor::regular as ph;
 
+pub const ASSISTANT: &str = ph::CHAT_TEARDROP_TEXT;
 pub const SAVE: &str = ph::FLOPPY_DISK;
 pub const UNDO: &str = ph::ARROW_COUNTER_CLOCKWISE;
 pub const REDO: &str = ph::ARROW_CLOCKWISE;

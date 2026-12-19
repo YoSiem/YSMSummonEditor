@@ -19,7 +19,7 @@ pub struct SkillPickerDialog {
 
 impl SkillPickerDialog {
     pub fn new(purpose: PickerPurpose) -> Self {
-        Self { purpose, search: SkillSearch::new() }
+        Self { purpose, search: SkillSearch::new(purpose != PickerPurpose::SkillTemplate) }
     }
 
     pub fn on_event(&mut self, event: &Event) {
@@ -27,18 +27,27 @@ impl SkillPickerDialog {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, id: egui::Id, env: &mut DialogContext<'_>) -> bool {
-        let title = match self.purpose {
-            PickerPurpose::AddRow(_) => "Add Skill",
-            PickerPurpose::ChangeSkill(..) => "Change Skill",
+        let (title, submit_label, hint) = match self.purpose {
+            PickerPurpose::AddRow(_) => ("Add Skill", "Select", "Double-click a skill or press Enter to pick it."),
+            PickerPurpose::ChangeSkill(..) => {
+                ("Change Skill", "Select", "Double-click a skill or press Enter to pick it.")
+            }
+            PickerPurpose::BrowseSkills => ("Skills", "Edit Skill", "Find a skill by name or ID."),
+            PickerPurpose::SkillTemplate => {
+                ("Choose a starting skill", "Continue to effects", "Copies settings into the draft.")
+            }
         };
         let mut picked = None;
         let mut cancelled = false;
+        let mut create = false;
 
         let outcome = modal::show(ctx, id, icons::ADD_SKILL, color::ACCENT_BRIGHT, title, 520.0, |ui| {
             widgets::control_row(
                 ui,
                 |ui| {
-                    widgets::section_title(ui, "All skills");
+                    if self.purpose == PickerPurpose::BrowseSkills {
+                        create = widgets::button(ui, icons::ADD_SKILL, "Create skill…").clicked();
+                    }
                 },
                 |ui| self.search.status(ui),
             );
@@ -51,17 +60,21 @@ impl SkillPickerDialog {
                     cancelled = true;
                 }
                 let selected = self.search.selected_skill().cloned();
-                if widgets::primary_button_enabled(ui, selected.is_some(), icons::CHECK, "Select").clicked() {
+                if widgets::primary_button_enabled(ui, selected.is_some(), icons::CHECK, submit_label).clicked() {
                     picked = selected;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(widgets::caption("Double-click a skill or press Enter to pick it."));
+                    ui.label(widgets::caption(hint));
                 });
             });
         });
 
         if let Some(skill) = picked {
             env.actions.push(Action::SkillPicked { purpose: self.purpose, skill });
+            return false;
+        }
+        if create {
+            env.actions.push(Action::OpenSkillPicker(PickerPurpose::SkillTemplate));
             return false;
         }
         !(cancelled || outcome.dismissed)

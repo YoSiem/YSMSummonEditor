@@ -68,7 +68,8 @@ impl EditorApp {
             return;
         }
 
-        let loading = self.state.summons_loading
+        let loading = self.assistant.busy()
+            || self.state.summons_loading
             || self.state.chain_loading
             || self.busy.is_some()
             || self.state.connection == crate::state::ConnectionStatus::Connecting
@@ -94,6 +95,49 @@ impl EditorApp {
         let selected = self.state.selected_row;
 
         match command {
+            "assistant" => actions.push(Action::OpenAssistant),
+            "agent" => {
+                self.assistant.open = true;
+                self.assistant.agent_mode = true;
+                self.assistant.draft = step.strip_prefix("agent ").unwrap_or_default().to_owned();
+                actions.push(Action::AskAssistant);
+            }
+            "resumetask" => {
+                self.assistant.draft = step.strip_prefix("resumetask ").unwrap_or_default().trim().into();
+                self.assistant.open = true;
+                actions.push(Action::ResumeAssistant);
+            }
+            "importdraft" => {
+                actions.push(Action::ImportAssistant(step.strip_prefix("importdraft ").unwrap_or_default().into()))
+            }
+            "exportdraft" => {
+                actions.push(Action::ExportAssistant(step.strip_prefix("exportdraft ").unwrap_or_default().into()))
+            }
+            "ask" => {
+                self.assistant.agent_mode = false;
+                self.assistant.open = true;
+                self.assistant.draft = step.strip_prefix("ask ").unwrap_or_default().to_owned();
+                actions.push(Action::AskAssistant);
+            }
+            "prepare" => {
+                println!("dev-script: {} staged changes before preparation", self.state.session.change_count());
+                actions.push(Action::PrepareAssistant);
+            }
+            "stageproposal" => {
+                println!("dev-script: {} staged changes before acceptance", self.state.session.change_count());
+                actions.push(Action::ApplyAssistant);
+            }
+            "reviewfile" => {
+                if let super::save_flow::SaveFlow::Reviewing { request, .. } = &self.save {
+                    let sql = self.render_change_script(request);
+                    if let Err(error) = std::fs::write(argument, sql) {
+                        eprintln!("dev-script: could not write review: {error}");
+                    }
+                } else {
+                    eprintln!("dev-script: no reviewed changes to export");
+                }
+            }
+            "maximize" => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)),
             "wait" => script.wait = number.max(0) as u32,
             "shot" => {
                 script.pending_shot = Some(PathBuf::from(argument));
@@ -135,6 +179,7 @@ impl EditorApp {
             "redo" => actions.push(Action::Redo),
             "picker" => actions.push(Action::OpenSkillPicker(PickerPurpose::AddRow(tree))),
             "editskill" => actions.push(Action::EditSkill(number)),
+            "newskill" => actions.push(Action::OpenNewSkill(number)),
             "creategroup" => actions.extend(selected.map(|uid| Action::CreateGroup(tree, uid))),
             "editgroup" => actions.extend(selected.map(|uid| Action::EditGroup(tree, uid))),
             "stats" => actions.push(Action::OpenStats),

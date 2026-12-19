@@ -11,7 +11,7 @@ use crate::action::Action;
 use crate::icons;
 use crate::theme::{self, color, space};
 use crate::widgets::{self, game_tooltip};
-use crate::worker::{Command, Event};
+use crate::worker::{Command, Event, SkillHoverKey};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -24,31 +24,41 @@ pub enum SearchInteraction {
 }
 
 pub struct SkillSearch {
+    include_pending: bool,
     query: String,
     edited_at: Option<Instant>,
     /// Generation of the request whose answer is awaited.
     awaiting: Option<u64>,
     started: bool,
     results: Vec<SkillDisplay>,
+    pending: Vec<SkillDisplay>,
     error: Option<String>,
     selected: Option<i32>,
 }
 
 impl SkillSearch {
-    pub fn new() -> Self {
+    pub fn new(include_pending: bool) -> Self {
         Self {
+            include_pending,
             query: String::new(),
             edited_at: None,
             awaiting: None,
             started: false,
             results: Vec::new(),
+            pending: Vec::new(),
             error: None,
             selected: None,
         }
     }
 
     pub fn selected_skill(&self) -> Option<&SkillDisplay> {
-        self.results.iter().find(|skill| Some(skill.skill_id) == self.selected)
+        self.result_rows().find(|skill| Some(skill.skill_id) == self.selected)
+    }
+
+    fn result_rows(&self) -> impl Iterator<Item = &SkillDisplay> {
+        self.pending.iter().chain(
+            self.results.iter().filter(|skill| !self.pending.iter().any(|pending| pending.skill_id == skill.skill_id)),
+        )
     }
 
     pub fn on_event(&mut self, event: &Event) {
@@ -90,7 +100,7 @@ impl SkillSearch {
             ui.label(widgets::caption("Searching…"));
             ui.add(egui::Spinner::new().size(theme::CAPTION_SIZE));
         } else {
-            ui.label(widgets::caption(format!("{} skills", self.results.len())));
+            ui.label(widgets::caption(format!("{} skills", self.result_rows().count())));
         }
     }
 
@@ -128,13 +138,24 @@ impl SkillSearch {
         if search.changed() {
             self.edited_at = Some(Instant::now());
         }
+        if self.include_pending {
+            let query = self.query.trim().to_lowercase();
+            self.pending = env
+                .session
+                .pending_skill_displays()
+                .filter(|skill| {
+                    skill.skill_id.to_string().contains(&query) || skill.skill_name.to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect();
+        }
         let enter = search.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
         if enter {
             // Enter confirms the highlighted (or only sensible) result.
             let candidate = self
                 .selected_skill()
                 .filter(|skill| add_blocked(skill.skill_id).is_none())
-                .or_else(|| self.results.iter().find(|skill| add_blocked(skill.skill_id).is_none()))
+                .or_else(|| self.result_rows().find(|skill| add_blocked(skill.skill_id).is_none()))
                 .cloned();
             match candidate {
                 Some(skill) if self.edited_at.is_none() && (group_members.is_none() || self.awaiting.is_none()) => {
@@ -142,7 +163,7 @@ impl SkillSearch {
                 }
                 _ if group_members.is_none()
                     || self.edited_at.is_some()
-                    || (self.awaiting.is_none() && self.results.is_empty()) =>
+                    || (self.awaiting.is_none() && self.result_rows().next().is_none()) =>
                 {
                     self.request(env.actions);
                 }
@@ -162,7 +183,7 @@ impl SkillSearch {
                 widgets::empty_state(ui, icons::SEARCH, "Searching…", "");
                 return;
             }
-            if group_members.is_some() && self.results.is_empty() {
+            if group_members.is_some() && self.result_rows().next().is_none() {
                 if let Some(error) = &self.error {
                     widgets::empty_state(ui, icons::ERROR, "Search failed", "Press Enter in the search box to retry.");
                     ui.vertical_centered(|ui| {
@@ -174,7 +195,8 @@ impl SkillSearch {
                 return;
             }
 
-            for skill in &self.results {
+            let mut selected_id = self.selected;
+            for skill in self.result_rows() {
                 let blocked = add_blocked(skill.skill_id);
                 let selected = Some(self.selected == Some(skill.skill_id));
                 let (response, added) = if let Some(members) = group_members {
@@ -188,12 +210,13 @@ impl SkillSearch {
                     (skill_row(ui, env, skill, selected), false)
                 };
                 if response.clicked() {
-                    self.selected = Some(skill.skill_id);
+                    selected_id = Some(skill.skill_id);
                 }
                 if added || (response.double_clicked() && blocked.is_none()) {
                     interaction = SearchInteraction::Activated(skill.clone());
                 }
             }
+            self.selected = selected_id;
         });
 
         interaction
@@ -271,5 +294,14 @@ fn skill_row(ui: &mut Ui, env: &mut DialogContext<'_>, skill: &SkillDisplay, sel
         color::TEXT_MUTED,
     );
 
-    response.on_hover_ui(|ui| game_tooltip::skill(ui, skill.skill_id, Some(skill)))
+    response.on_hover_ui(|ui| {
+        game_tooltip::skill(
+            ui,
+            SkillHoverKey::new(skill.skill_id, 1),
+            Some(skill),
+            env.hover_tooltips,
+            env.textures,
+            env.actions,
+        );
+    })
 }

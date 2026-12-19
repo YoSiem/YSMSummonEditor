@@ -7,7 +7,8 @@
 //! leaves every staged change in place.
 
 use chrono::Local;
-use ysm_core::commit::{CommitRequest, CommitResult};
+use ysm_agent::readback::SaveReceipt;
+use ysm_core::commit::CommitRequest;
 use ysm_core::model::SummonListItem;
 use ysm_core::review::build_review_rows;
 use ysm_core::save_plan::{SaveAnswer, SavePlanner, SaveQuestion, UsageReport};
@@ -146,8 +147,11 @@ impl EditorApp {
             format!("Server: {},{}\nDatabase: {}", database.server, database.effective_port(), database.database)
         };
         let details = format!(
-            "{target}\n\nSkillTree changes: {}\nSkill field updates: {}\nStatResource updates: {}\nGrowth bonus updates: {}\nRandom group updates: {}",
+            "{target}\n\nSkillTree changes: {}\nNew skills: {}\nNew summons: {}\nNew strings: {}\nSkill field updates: {}\nStatResource updates: {}\nGrowth bonus updates: {}\nRandom group updates: {}",
             request.trees.len(),
+            request.skill_inserts.len(),
+            request.summon_inserts.len(),
+            request.string_inserts.len(),
             request.skills.len(),
             request.stats.len(),
             request.level_bonuses.len(),
@@ -200,7 +204,7 @@ impl EditorApp {
         }
     }
 
-    fn render_change_script(&self, request: &CommitRequest) -> String {
+    pub(super) fn render_change_script(&self, request: &CommitRequest) -> String {
         let generated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         if !self.state.demo && self.state.settings.database.engine == DatabaseEngine::MariaDb {
             render_mariadb_script(request, &generated_at)
@@ -213,23 +217,45 @@ impl EditorApp {
         let SaveFlow::Confirming { origin, request } = self.take_save_flow() else {
             return;
         };
-        self.worker.send(Command::Commit { request });
+        let chain_ids = self.state.session.chain().map(|c| c.summon_ids()).unwrap_or_default();
+        self.worker.send(Command::Commit { request, chain_ids });
         self.busy = Some("Saving changes to the database…");
         self.save = SaveFlow::Committing(origin);
     }
 
-    pub(super) fn on_committed(&mut self, result: Outcome<CommitResult>) {
+    pub(super) fn on_committed(&mut self, result: Outcome<SaveReceipt>) {
         self.busy = None;
         let SaveFlow::Committing(origin) = self.take_save_flow() else {
             return;
         };
         match result {
-            Ok(result) => {
+            Ok(receipt) => {
+                self.state.hover_tooltips.clear();
+                let result = receipt.written;
+                let checks = receipt.readback.checks.len();
+                let verified = receipt.readback.verified();
+                let verification = if verified {
+                    format!("Verified {checks} database {}.", if checks == 1 { "record" } else { "records" })
+                } else {
+                    "Database readback needs attention.".into()
+                };
                 let summary = format!(
-                    "Saved trees: {}, skills: {}, random groups: {}.",
-                    result.updated_trees, result.updated_skills, result.updated_random_groups
+                    "Saved trees: {}, new skills: {}, updated skills: {}, random groups: {}, new summons: {}, new strings: {}. {verification}",
+                    result.updated_trees,
+                    result.inserted_skills,
+                    result.updated_skills,
+                    result.updated_random_groups,
+                    result.inserted_summons,
+                    result.inserted_strings
                 );
-                self.toasts.push(ToastKind::Success, format!("Changes saved successfully. {summary}"));
+                self.toasts.push(
+                    if verified { ToastKind::Success } else { ToastKind::Warning },
+                    format!("Changes committed. {verification}"),
+                );
+                #[cfg(debug_assertions)]
+                if std::env::var_os("YSM_DEV_SCRIPT").is_some() {
+                    println!("database save: {summary}");
+                }
 
                 // Reload from the database so the editor shows exactly what was written.
                 let next = match origin {
@@ -240,7 +266,23 @@ impl EditorApp {
                     Some(summon) => self.load_chain(summon),
                     None => self.state.session.clear(),
                 }
+                if result.inserted_summons > 0 {
+                    self.search_summons();
+                }
                 self.set_status(summary);
+                if !verified {
+                    let mut discrepancies: Vec<_> = receipt
+                        .readback
+                        .checks
+                        .iter()
+                        .filter(|c| !c.matches)
+                        .map(|c| format!("{} #{} differs from the reviewed change.", c.kind, c.id))
+                        .collect();
+                    discrepancies.extend(receipt.readback.read_error);
+                    self.push_dialog(Dialog::message(MessageDialog::new(MessageKind::Warning,"Changes committed · verify database",
+                        "The database confirmed the save. Inspect the reloaded resources before making further edits.")
+                        .items(discrepancies).button(icons::CLOSE,"Close",ButtonStyle::Plain,None)));
+                }
             }
             Err(error) => self.save_failed(commit_failure_text(error.kind), error.message),
         }
